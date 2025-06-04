@@ -7,7 +7,7 @@ from glob import glob
 # 这里我们不做真正的安装逻辑，只是用setup.py作为调用wheel安装的一种方式
 def install_wheel(wheel_path):
     """Install the provided wheel using pip."""
-    subprocess.check_call([sys.executable, '-m', 'pip', 'install', wheel_path])
+    subprocess.check_call([sys.executable, '-m', 'pip', 'install', wheel_path, '--no-deps'])
 
 
 # 自动寻找当前目录下的wheel文件
