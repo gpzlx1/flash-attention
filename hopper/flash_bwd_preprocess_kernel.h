@@ -18,7 +18,7 @@ namespace flash {
 
 using namespace cute;
 
-template <class TileShape_MK_, class Element, class ElementAccum, class ArchTag_, bool Clear_dQaccum, bool Varlen>
+template <class TileShape_MK_, class Element, class ElementAccum, class ArchTag_, bool Clear_dQaccum, bool Varlen, int kBlockN>
 class FlashAttnBwdPreprocess {
 
 public:
@@ -84,6 +84,7 @@ public:
         ShapedQaccum const shape_dQaccum;
         StridedQaccum const stride_dQaccum;
         int num_batch;  // We need this to know the size of dq_semaphore in case of varlen
+        int num_blocks_n;
         int* dq_semaphore;
         int const* cu_seqlens = nullptr;
         int const* seqused = nullptr;
@@ -107,6 +108,7 @@ public:
         ShapedQaccum const shape_dQaccum;
         StridedQaccum const stride_dQaccum;
         int num_batch;
+        int num_blocks_n;
         int* dq_semaphore;
         int const* cu_seqlens = nullptr;
         int const* seqused = nullptr;
@@ -133,6 +135,7 @@ public:
             args.shape_dQaccum,
             args.stride_dQaccum,
             args.num_batch,
+            args.num_blocks_n,
             args.dq_semaphore,
             args.cu_seqlens,
             args.seqused
@@ -242,7 +245,13 @@ public:
         if (params.dq_semaphore != nullptr && thread_idx == 0) {
             int const num_batch = params.num_batch;
             int const num_head = get<2>(params.shape_O);
-            params.dq_semaphore[bidh + bidb * num_head + m_block * num_head * num_batch] = 0;
+            int total_blocks;
+            if (is_varlen) {
+              total_blocks = cute::ceil_div(params.cu_seqlens[bidb + 1] - params.cu_seqlens[bidb], kBlockN);
+            } else {
+                total_blocks = params.num_blocks_n;
+            }
+            params.dq_semaphore[bidh + bidb * num_head + m_block * num_head * num_batch] = total_blocks - 1;
         }
 
     }

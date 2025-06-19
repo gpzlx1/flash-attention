@@ -22,10 +22,12 @@
 #include "softmax.h"
 #include "utils.h"
 #include "copy_sm90_bulk_reduce.hpp"
+#include "relaxed_barrier.h"
 
 namespace flash {
 
 using namespace cute;
+
 
 template <int Stages, int Stages_dO, int Stages_dS, class ClusterShape_, class TileShape_MNK_, class Element_, class ElementAccum_, class ArchTag_,
         bool Is_causal_, bool Is_local_, bool Has_softcap_, bool Varlen_, bool Deterministic,
@@ -394,7 +396,7 @@ struct CollectiveMainloopBwdSm90 {
         // (1 - tanh^2) * softmax_scale / softcap_val * softcap_val = (1 - tanh^2) * softmax_scale.
         // Instead we multiply by (1 - tanh^2) and multiply dK and dV by params.softmax_scale
         // (the original softmax_scale) at the end.
-        return {args.shape_Q, args.shape_K, 
+        return {args.shape_Q, args.shape_K,
                 args.shape_V, args.shape_dO,
                 args.ptr_dQaccum, args.shape_dQaccum, args.stride_dQaccum,
                 cutlass::FastDivmod(cute::ceil_div(get<2>(args.shape_Q), get<2>(args.shape_K))),
@@ -605,10 +607,12 @@ struct CollectiveMainloopBwdSm90 {
         auto [m_block_min, m_block_max] = BlockMN_t::get_m_block_min_max(
             seqlen_info, n_block, bidb, params.window_size_left,
             params.window_size_right, 0 /*sink_token_length*/);
-        // It's possible to have m_block_max <= m_block_min. Exit early
-        if constexpr (Is_causal || Is_local || Varlen) {
-            if (m_block_max <= m_block_min) { return; }
-        }
+        m_block_min = cute::min(m_block_min, m_block_max);
+
+        int const num_batch = params.num_batch;
+        int const num_head = get<2>(params.shape_Q);
+        int *lock_ptr = !Deterministic ? nullptr : params.dq_semaphore + bidb * num_head + bidh;
+        using Barrier = RelaxedBarrier<cutlass::detail::SyncwarpSync>;
 
         Tensor sdQ = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_dqacc.data()), SmemLayoutdQaccum{});
         static constexpr int dQ_TMA_num_bytes = CUTE_STATIC_V(size<0>(sdQ)) * sizeof(ElementAccum);
@@ -619,11 +623,14 @@ struct CollectiveMainloopBwdSm90 {
         Tensor gdQaccum_ = local_tile(domain_offset(make_coord(seqlen_info.offset_q_padded * kHeadDim), mdQaccum), Shape<Int<kBlockM * kHeadDim>>{}, make_coord(_));  // (M * K, _)
         Tensor gdQaccum = cute::flat_divide(gdQaccum_, Int<kBlockM * kHeadDim / NumMmaWarpGroups>{});  // (M * K / WG, WG, _)
 
-        int const num_batch = params.num_batch;
-        int const num_head = get<2>(params.shape_Q);
-        int *lock_ptr = !Deterministic ? nullptr : params.dq_semaphore + bidb * num_head + bidh;
-        using Barrier = cutlass::GenericBarrier<cutlass::detail::SyncwarpSync>;
-        bool const lane_predicate = cute::elect_one_sync();
+        bool const lane_predicate = threadIdx.x % cutlass::NumThreadsPerWarp == 0;
+
+        if constexpr (Deterministic) {
+            #pragma unroll 2
+            for (int m_block = 0; m_block < m_block_min; ++m_block) {
+                Barrier::arrive_inc_relaxed(lock_ptr, threadIdx.x % cutlass::NumThreadsPerWarp, m_block * num_batch * num_head, -1);
+            }
+        }
         int m_block = m_block_min;
         #pragma unroll 2
         for (; m_block < m_block_max; ++m_block) {
@@ -644,17 +651,19 @@ struct CollectiveMainloopBwdSm90 {
                 cutlass::arch::NamedBarrier::arrive(cutlass::NumThreadsPerWarpGroup + cutlass::NumThreadsPerWarp, static_cast<uint32_t>(BwdNamedBarriers::dQEmptyWG1) + warpgroup_idx /*id*/);  // sdQ empty, ready to be written to
             });
             if constexpr (Deterministic) {
-                Barrier::arrive_inc(lock_ptr, threadIdx.x % cutlass::NumThreadsPerWarp, m_block * num_batch * num_head);
+                Barrier::arrive_inc(lock_ptr, threadIdx.x % cutlass::NumThreadsPerWarp, m_block * num_batch * num_head, -1);
             }
         }
-        if constexpr (Is_local && Deterministic) {
-            constexpr int kBlockM = get<0>(TileShape_MNK{});
-            int const m_block_global_max = cute::ceil_div(seqlen_info.seqlen_q, kBlockM);
-            #pragma unroll 2
-            for (; m_block < m_block_global_max; ++m_block) {
-                Barrier::arrive_inc(lock_ptr, threadIdx.x % cutlass::NumThreadsPerWarp, m_block * num_batch * num_head);
-            }
-        }
+        // This should be necessary. Kept here for debugging purpose.
+        //
+        // if constexpr (Deterministic) {
+        //     constexpr int kBlockM = get<0>(TileShape_MNK{});
+        //     int const m_block_global_max = cute::ceil_div(seqlen_info.seqlen_q, kBlockM);
+        //     #pragma unroll 2
+        //     for (int m_block = m_block_max; m_block < m_block_global_max; ++m_block) {
+        //         Barrier::arrive_inc_relaxed(lock_ptr, threadIdx.x % cutlass::NumThreadsPerWarp, m_block * num_batch * num_head, -1);
+        //     }
+        // }
     }
 
     CUTLASS_DEVICE void

@@ -30,7 +30,7 @@ struct TileSchedulerArguments {
 
 ///////////////////////////////////////////////////////////////////////////////
 
-template<bool Varlen=false, bool Split=false, bool PackGQA=false, int kBlock=128>
+template<bool Varlen=false, bool Split=false, bool PackGQA=false, int kBlock=128, bool kBackwardInN=false>
 class SingleTileScheduler {
 
 public:
@@ -91,7 +91,7 @@ public:
     CUTLASS_DEVICE
     WorkTileInfo
     get_initial_work(Params const& params) const {
-        WorkTileInfo work_info {int(blockIdx.x), int(blockIdx.y), int(blockIdx.z), 0};
+        WorkTileInfo work_info {int(kBackwardInN ? gridDim.x - 1 - blockIdx.x : blockIdx.x), int(blockIdx.y), int(blockIdx.z), 0};
         if constexpr (Split) {
             int split_idx;
             work_info.bidh = params.nsplits_divmod.divmod(split_idx, work_info.bidh);
@@ -441,7 +441,7 @@ public:
     CUTLASS_DEVICE
     WorkTileInfo
     get_initial_work(Params const& params) const {
-        return {int(blockIdx.x)};
+        return {int(gridDim.x - 1 - blockIdx.x)};
     }
 
     CUTLASS_DEVICE
