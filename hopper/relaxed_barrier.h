@@ -36,19 +36,34 @@ protected:
 
 public:
   CUTLASS_DEVICE
-  static void wait_eq(void *lock_ptr, int thread_idx, int flag_idx, T val = 1) {
+  static void wait_eq(void *lock_ptr, int thread_idx, int flag_idx, T val = 1,
+                      T token = -1) {
     T *flag_ptr = reinterpret_cast<T *>(lock_ptr) + flag_idx;
 
-    auto x = ld_relaxed(flag_ptr);
-    while (x != val) {
-      x = ld_relaxed(flag_ptr);
+    if (thread_idx == 0) {
+      auto x = token;
+      while (x != val) {
+        x = ld_relaxed(flag_ptr);
+      }
     }
     Sync::sync();
   }
 
   CUTLASS_DEVICE
+  static T try_wait_eq(void *lock_ptr, int thread_idx, int flag_idx,
+                       T val = 1) {
+    T *flag_ptr = reinterpret_cast<T *>(lock_ptr) + flag_idx;
+
+    if (thread_idx == 0) {
+      return ld_relaxed(flag_ptr);
+    } else {
+      return val - 1; // Never equals. This is not used later.
+    }
+  }
+
+  CUTLASS_DEVICE
   static void arrive_inc(void *lock_ptr, int thread_idx, int flag_idx,
-                         int val = 1) {
+                         T val = 1) {
     T *flag_ptr = reinterpret_cast<T *>(lock_ptr) + flag_idx;
 
     Sync::sync();
@@ -59,7 +74,7 @@ public:
 
   CUTLASS_DEVICE
   static void arrive_inc_relaxed(void *lock_ptr, int thread_idx, int flag_idx,
-                                 int val = 1) {
+                                 T val = 1) {
     T *flag_ptr = reinterpret_cast<T *>(lock_ptr) + flag_idx;
 
     if (thread_idx == 0) {

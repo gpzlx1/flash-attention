@@ -625,17 +625,23 @@ struct CollectiveMainloopBwdSm90 {
 
         bool const lane_predicate = threadIdx.x % cutlass::NumThreadsPerWarp == 0;
 
+        int token = -1;
         if constexpr (Deterministic) {
+            if (m_block_min != m_block_max) {
+                token = Barrier::try_wait_eq(lock_ptr, threadIdx.x % cutlass::NumThreadsPerWarp, m_block_min * num_batch * num_head, n_block);
+            }
             #pragma unroll 2
-            for (int m_block = 0; m_block < m_block_min; ++m_block) {
-                Barrier::arrive_inc_relaxed(lock_ptr, threadIdx.x % cutlass::NumThreadsPerWarp, m_block * num_batch * num_head, -1);
+            for (int m_block = threadIdx.x % cutlass::NumThreadsPerWarp; m_block < m_block_min; m_block += cutlass::NumThreadsPerWarp) {
+                if (m_block < m_block_min) {
+                    Barrier::arrive_inc_relaxed(lock_ptr, 0, m_block * num_batch * num_head, -1);
+                }
             }
         }
         int m_block = m_block_min;
         #pragma unroll 2
         for (; m_block < m_block_max; ++m_block) {
             if constexpr (Deterministic) {
-                Barrier::wait_eq(lock_ptr, threadIdx.x % cutlass::NumThreadsPerWarp, m_block * num_batch * num_head, n_block);
+                Barrier::wait_eq(lock_ptr, threadIdx.x % cutlass::NumThreadsPerWarp, m_block * num_batch * num_head, n_block, token);
             }
             #pragma unroll
             for (int warpgroup_idx = 0; warpgroup_idx < NumMmaWarpGroups; ++warpgroup_idx) {
@@ -647,14 +653,27 @@ struct CollectiveMainloopBwdSm90 {
             }
             // Note, the for_each() function is required here to ensure `warpgroup_idx` is of type Int<x>.
             for_each(make_int_sequence<NumMmaWarpGroups>{}, [&] (auto warpgroup_idx) {
-                if (lane_predicate) { tma_store_wait<NumMmaWarpGroups - 1 - CUTE_STATIC_V(warpgroup_idx)>(); }
+                if (warpgroup_idx == NumMmaWarpGroups - 1) {
+                    if constexpr (Deterministic) {
+                        // No worries about possible OOB reads, we over-allocated by one "m block".
+                        token = Barrier::try_wait_eq(lock_ptr, threadIdx.x % cutlass::NumThreadsPerWarp, (m_block + 1) * num_batch * num_head, n_block);
+                        if (m_block != m_block_min) {
+                            Barrier::arrive_inc(lock_ptr, (1 + threadIdx.x) % cutlass::NumThreadsPerWarp, (m_block - 1) * num_batch * num_head, -1);
+                        }
+                    }
+                }
+                if (lane_predicate) {
+                    tma_store_wait<NumMmaWarpGroups - 1 - CUTE_STATIC_V(warpgroup_idx)>();
+                }
                 cutlass::arch::NamedBarrier::arrive(cutlass::NumThreadsPerWarpGroup + cutlass::NumThreadsPerWarp, static_cast<uint32_t>(BwdNamedBarriers::dQEmptyWG1) + warpgroup_idx /*id*/);  // sdQ empty, ready to be written to
             });
-            if constexpr (Deterministic) {
-                Barrier::arrive_inc(lock_ptr, threadIdx.x % cutlass::NumThreadsPerWarp, m_block * num_batch * num_head, -1);
+        }
+        if constexpr (Deterministic) {
+            if (m_block_min != m_block_max) {
+                Barrier::arrive_inc(lock_ptr, (1 + threadIdx.x) % cutlass::NumThreadsPerWarp, (m_block_max - 1) * num_batch * num_head, -1);
             }
         }
-        // This should be necessary. Kept here for debugging purpose.
+        // This shouldn't be necessary. Kept here for debugging purpose.
         //
         // if constexpr (Deterministic) {
         //     constexpr int kBlockM = get<0>(TileShape_MNK{});
