@@ -5,6 +5,7 @@ import itertools
 import pytest
 import torch
 import torch.nn.functional as F
+from packaging import version
 
 from einops import rearrange, repeat
 try:
@@ -46,6 +47,20 @@ COMPILED_HDIMS = (
     + ([192] if not DISABLE_HDIM192 else [])
     + ([256] if not DISABLE_HDIM256 else [])
 )
+
+
+COMPILE_OP_CHECK = os.getenv("COMPILE_OP_CHECK", "FALSE") == "TRUE"
+if COMPILE_OP_CHECK and version.parse(torch.__version__) >= version.parse("2.6.0"):
+    # Check the correctness of custom wraps.
+    from torch.testing._internal.optests.generate_tests import safe_schema_check, safe_fake_check
+    def run_opcheck(fn):
+        def wrapper(*args, **kwargs):
+            safe_schema_check(fn, args, kwargs)
+            safe_fake_check(fn, args, kwargs)
+            return fn(*args, **kwargs)
+        return wrapper
+    flash_attn_func = run_opcheck(flash_attn_func)
+    flash_attn_varlen_func = run_opcheck(flash_attn_varlen_func)
 
 
 # @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float8_e4m3fn])
