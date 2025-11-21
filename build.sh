@@ -28,11 +28,11 @@ if [ "$CUSTOM_TORCH_29" == "1" ]; then
     python3 -m pip install \
         --no-cache-dir \
         --no-build-isolation \
-        byted-torch==2.9.0.post2 && \
+        byted-torch==2.9.1.post1 && \
     python3 -m pip install --no-cache-dir \
-        triton==3.5.0 \
-        torchaudio==2.9.0+cu129 \
-        torchvision==0.24.0+cu129 \
+        triton==3.5.1 \
+        torchaudio==2.9.1+cu129 \
+        torchvision==0.24.1+cu129 \
         --index-url https://download.pytorch.org/whl/cu129
 fi
 
