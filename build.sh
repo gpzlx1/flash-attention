@@ -36,9 +36,27 @@ if [ "$CUSTOM_TORCH_29" == "1" ]; then
         --index-url https://download.pytorch.org/whl/cu129
 fi
 
+export MAX_JOBS=${CUSTOM_MAX_JOBS:-8}
+echo "MAX_JOBS ${MAX_JOBS}"
+export FLASH_ATTENTION_FORCE_BUILD=TRUE
+export LDFLAGS=-L/usr/local/cuda/lib64/stubs
 mkdir -p output
 cp -f scm_setup.py output/setup.py
 
+# fa2
+if [ "$CUSTOM_ENABLE_FA2" == "1" ]; then
+    export FLASH_ATTN_CUDA_ARCHS="80;90;100"
+    export MAX_JOBS=${CUSTOM_FA2_MAX_JOBS:-20}
+    export MAX_NVCC_THREADS=${CUSTOM_FA2_NVCC_THTREADS:=2}
+    python3 setup.py bdist_wheel
+    mv dist/*.whl output/
+fi
+
+# fa3
+export FLASH_ATTENTION_DISABLE_SM80="TRUE"
+export FLASH_ATTENTION_DISABLE_FP16="TRUE"
+export MAX_JOBS=${CUSTOM_FA3_MAX_JOBS:-12}
+export MAX_NVCC_THREADS=${CUSTOM_FA3_NVCC_THTREADS:=8}
 cd hopper
 python3 setup.py bdist_wheel
 cp -f dist/*.whl ../output/
