@@ -440,9 +440,6 @@ public:
     CUTLASS_DEVICE
     WorkTileInfo
     get_initial_work(Params const& params) const {
-<<<<<<< HEAD
-        return {int(gridDim.x - 1 - blockIdx.x)};
-=======
         int tile_idx = blockIdx.x;
         int block, bidh, bidb;
         int l2_mod, bidhb, bidhb_residual;
@@ -470,7 +467,6 @@ public:
             block = num_blocks - block - 1;
         }
         return {block, bidh, is_valid_tile ? bidb : -1};
->>>>>>> upstream/main
     }
 
     CUTLASS_DEVICE

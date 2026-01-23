@@ -1,10 +1,6 @@
 # Copyright (c) 2023, Tri Dao.
 
-<<<<<<< HEAD
 from typing import Optional, Union, Dict, Any, Tuple, List
-=======
-from typing import Optional, Union, List, Tuple
->>>>>>> upstream/main
 
 import torch
 import torch.nn as nn
@@ -25,32 +21,6 @@ def round_multiple(x, m):
     return (x + m - 1) // m * m
 
 
-<<<<<<< HEAD
-# torch.compile() support is only enabled for pytorch >= 2.4
-# The reason for this is that we are using the new custom_op and register_fake
-# APIs, which support inplace modification of inputs in the function itself
-if torch.__version__ >= "2.4.0":
-    _torch_custom_op_wrapper = torch.library.custom_op
-    _torch_register_fake_wrapper = torch.library.register_fake
-else:
-    def noop_custom_op_wrapper(name, fn=None, /, *, mutates_args, device_types=None, schema=None):
-        def wrap(func):
-            return func
-        if fn is None:
-            return wrap
-        return fn
-    def noop_register_fake_wrapper(op, fn=None, /, *, lib=None, _stacklevel=1):
-        def wrap(func):
-            return func
-        if fn is None:
-            return wrap
-        return fn
-    _torch_custom_op_wrapper = noop_custom_op_wrapper
-    _torch_register_fake_wrapper = noop_register_fake_wrapper
-
-
-@_torch_custom_op_wrapper("flash_attn_v3::_flash_attn_forward", mutates_args={}, device_types="cuda")
-=======
 def round_up_headdim(head_size: int) -> int:
     from flash_attn_config import CONFIG
 
@@ -73,36 +43,10 @@ def round_up_headdim(head_size: int) -> int:
 
 
 @torch.library.custom_op("flash_attn_3::_flash_attn_forward", mutates_args=(), device_types="cuda")
->>>>>>> upstream/main
 def _flash_attn_forward(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
-<<<<<<< HEAD
-    k_new: Optional[torch.Tensor],
-    v_new: Optional[torch.Tensor],
-    qv: Optional[torch.Tensor],
-    out: Optional[torch.Tensor],
-    cu_seqlens_q: Optional[torch.Tensor],
-    cu_seqlens_k: Optional[torch.Tensor],
-    cu_seqlens_k_new: Optional[torch.Tensor],
-    seqused_q: Optional[torch.Tensor],
-    seqused_k: Optional[torch.Tensor],
-    max_seqlen_q: Optional[int],
-    max_seqlen_k: Optional[int],
-    page_table: Optional[torch.Tensor],
-    kv_batch_idx: Optional[torch.Tensor],
-    leftpad_k: Optional[torch.Tensor],
-    rotary_cos: Optional[torch.Tensor],
-    rotary_sin: Optional[torch.Tensor],
-    seqlens_rotary: Optional[torch.Tensor],
-    q_descale: Optional[float],
-    k_descale: Optional[float],
-    v_descale: Optional[float],
-    softmax_scale: Optional[float],
-    causal: bool,
-    window_size: Optional[List[int]] = None,
-=======
     k_new: Optional[torch.Tensor] = None,
     v_new: Optional[torch.Tensor] = None,
     qv: Optional[torch.Tensor] = None,
@@ -125,9 +69,7 @@ def _flash_attn_forward(
     v_descale: Optional[torch.Tensor] = None,
     softmax_scale: Optional[float] = None,
     causal: bool = False,
-    window_size_left: int = -1,
-    window_size_right: int = -1,
->>>>>>> upstream/main
+    window_size: Optional[List[int]] = None,
     attention_chunk: int = 0,
     softcap: float = 0.0,
     rotary_interleaved: bool = True,
@@ -136,12 +78,9 @@ def _flash_attn_forward(
     pack_gqa: Optional[bool] = None,
     sm_margin: int = 0,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-<<<<<<< HEAD
     if window_size is None:
         window_size = (-1, -1)
 
-=======
->>>>>>> upstream/main
     q, k, k_new, v_new = [maybe_contiguous(x) for x in (q, k, k_new, v_new)]
     v = v.contiguous() if v.stride(-1) != 1 and v.stride(-3) != 1 else v
     cu_seqlens_q, cu_seqlens_k, cu_seqlens_k_new = [
@@ -179,8 +118,8 @@ def _flash_attn_forward(
         v_descale,
         softmax_scale,
         causal,
-        window_size_left,
-        window_size_right,
+        window_size[0],
+        window_size[1],
         attention_chunk,
         softcap,
         rotary_interleaved,
@@ -189,10 +128,6 @@ def _flash_attn_forward(
         pack_gqa,
         sm_margin,
     )
-<<<<<<< HEAD
-    return out, softmax_lse, out_accum, softmax_lse_accum
-=======
->>>>>>> upstream/main
 
     if out_accum is None:
         out_accum = torch.tensor([], device=out.device)
@@ -230,52 +165,6 @@ def _flash_attn_forward_fake(
     v_descale: Optional[torch.Tensor] = None,
     softmax_scale: Optional[float] = None,
     causal: bool = False,
-    window_size_left: int = -1,
-    window_size_right: int = -1,
-    attention_chunk: int = 0,
-    softcap: float = 0.0,
-    rotary_interleaved: bool = True,
-    scheduler_metadata: Optional[torch.Tensor] = None,
-    num_splits: int = 1,
-    pack_gqa: Optional[bool] = None,
-    sm_margin: int = 0,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """
-    Symbolic fake implementation of flash attention forward.
-    Returns tensors with the correct shapes and dtypes without actual computation.
-    """
-
-    # Determine if we're in varlen mode
-    is_varlen_q = cu_seqlens_q is not None
-
-<<<<<<< HEAD
-@_torch_register_fake_wrapper("flash_attn_v3::_flash_attn_forward")
-def _flash_attn_forward_fake(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    k_new: Optional[torch.Tensor],
-    v_new: Optional[torch.Tensor],
-    qv: Optional[torch.Tensor],
-    out: Optional[torch.Tensor],
-    cu_seqlens_q: Optional[torch.Tensor],
-    cu_seqlens_k: Optional[torch.Tensor],
-    cu_seqlens_k_new: Optional[torch.Tensor],
-    seqused_q: Optional[torch.Tensor],
-    seqused_k: Optional[torch.Tensor],
-    max_seqlen_q: Optional[int],
-    max_seqlen_k: Optional[int],
-    page_table: Optional[torch.Tensor],
-    kv_batch_idx: Optional[torch.Tensor],
-    leftpad_k: Optional[torch.Tensor],
-    rotary_cos: Optional[torch.Tensor],
-    rotary_sin: Optional[torch.Tensor],
-    seqlens_rotary: Optional[torch.Tensor],
-    q_descale: Optional[float],
-    k_descale: Optional[float],
-    v_descale: Optional[float],
-    softmax_scale: Optional[float],
-    causal: bool,
     window_size: Optional[List[int]] = None,
     attention_chunk: int = 0,
     softcap: float = 0.0,
@@ -293,8 +182,6 @@ def _flash_attn_forward_fake(
     # Determine if we're in varlen mode
     is_varlen_q = cu_seqlens_q is not None
 
-=======
->>>>>>> upstream/main
     # Get dimensions from query tensor
     if is_varlen_q:
         # varlen mode: q is (total_q, num_heads, head_size)
@@ -319,13 +206,6 @@ def _flash_attn_forward_fake(
         out_dtype = q_type
 
     # Create output tensor
-<<<<<<< HEAD
-    if out is None:
-        if is_varlen_q:
-            out = torch.empty((total_q, num_heads, head_size_v), dtype=out_dtype, device=q.device)
-        else:
-            out = torch.empty((batch_size, seqlen_q, num_heads, head_size_v), dtype=out_dtype, device=q.device)
-=======
     if out_ is not None:
         # If out_ is provided, _flash_attn_forward becomes non-functional
         raise TypeError("Tracing (torch.compile/torch.export) with pre-allocated output tensor is not supported.")
@@ -334,7 +214,6 @@ def _flash_attn_forward_fake(
         out = torch.empty((total_q, num_heads, head_size_v), dtype=out_dtype, device=q.device)
     else:
         out = torch.empty((batch_size, seqlen_q, num_heads, head_size_v), dtype=out_dtype, device=q.device)
->>>>>>> upstream/main
 
     # Create softmax_lse tensor
     if is_varlen_q:
@@ -357,22 +236,13 @@ def _flash_attn_forward_fake(
             softmax_lse_accum = torch.empty((num_splits, batch_size, num_heads, seqlen_q), dtype=torch.float32, device=q.device)
     else:
         # Tensors are not set when num_splits < 1
-<<<<<<< HEAD
-        out_accum = None # torch.tensor([], device=out.device)
-        softmax_lse_accum = None # torch.tensor([], device=out.device)
-=======
         out_accum = torch.tensor([], device=out.device)
         softmax_lse_accum = torch.tensor([], device=out.device)
->>>>>>> upstream/main
 
     return out, softmax_lse, out_accum, softmax_lse_accum
 
 
-<<<<<<< HEAD
-@_torch_custom_op_wrapper("flash_attn_v3::_flash_attn_backward", mutates_args=("dq", "dk", "dv"), device_types="cuda")
-=======
 @torch.library.custom_op("flash_attn_3::_flash_attn_backward", mutates_args=("dq", "dk", "dv"), device_types="cuda")
->>>>>>> upstream/main
 def _flash_attn_backward(
     dout: torch.Tensor,
     q: torch.Tensor,
@@ -380,20 +250,6 @@ def _flash_attn_backward(
     v: torch.Tensor,
     out: torch.Tensor,
     softmax_lse: torch.Tensor,
-<<<<<<< HEAD
-    cu_seqlens_q: Optional[torch.Tensor],
-    cu_seqlens_k: Optional[torch.Tensor],
-    sequed_q: Optional[torch.Tensor],
-    sequed_k: Optional[torch.Tensor],
-    max_seqlen_q: Optional[int],
-    max_seqlen_k: Optional[int],
-    dq: Optional[torch.Tensor],
-    dk: Optional[torch.Tensor],
-    dv: Optional[torch.Tensor],
-    softmax_scale: Optional[float],
-    causal: bool,
-    window_size: Optional[List[int]] = None,
-=======
     cu_seqlens_q: Optional[torch.Tensor] = None,
     cu_seqlens_k: Optional[torch.Tensor] = None,
     sequed_q: Optional[torch.Tensor] = None,
@@ -405,21 +261,14 @@ def _flash_attn_backward(
     dv: Optional[torch.Tensor] = None,
     softmax_scale: Optional[float] = None,
     is_causal: bool = False,
-    window_size_left: int = -1,
-    window_size_right: int = -1,
->>>>>>> upstream/main
+    window_size: Optional[List[int]] = None,
     softcap: float = 0.0,
     deterministic: bool = False,
     sm_margin: int = 0,
 ) -> torch.Tensor:
-<<<<<<< HEAD
     if window_size is None:
         window_size = (-1, -1)
 
-    # dq, dk, dv are allocated by us so they should already be contiguous
-    dout, q, k, v, out = [maybe_contiguous(x) for x in (dout, q, k, v, out)]
-    dq, dk, dv, softmax_d, *rest = flash_attn_3_cuda.bwd(
-=======
     # dq, dk, dv are allocated by us so they should already be contiguous
     dout, q, k, v, out = [maybe_contiguous(x) for x in (dout, q, k, v, out)]
     softmax_d, *rest = flash_attn_3_cuda.bwd(
@@ -440,8 +289,8 @@ def _flash_attn_backward(
         max_seqlen_k,
         softmax_scale,
         is_causal,
-        window_size_left,
-        window_size_right,
+        window_size[0],
+        window_size[1],
         softcap,
         deterministic,
         sm_margin,
@@ -468,12 +317,16 @@ def _flash_attn_backward_fake(
     dv: Optional[torch.Tensor] = None,
     softmax_scale: Optional[float] = None,
     is_causal: bool = False,
-    window_size_left: int = -1,
-    window_size_right: int = -1,
+    window_size: Optional[List[int]] = None,
     softcap: float = 0.0,
     deterministic: bool = False,
     sm_margin: int = 0,
 ) -> torch.Tensor:
+    if window_size is None:
+        window_size = (-1, -1)
+
+    window_size_left = window_size[0]
+    window_size_right = window_size[1]
 
     is_varlen_q = cu_seqlens_q is not None
     is_varlen_k = cu_seqlens_q is not None
@@ -563,7 +416,6 @@ def _backward(ctx, dout, *grads):
     q, k, v, out, softmax_lse = ctx.saved_tensors
     dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
     _flash_attn_backward(
->>>>>>> upstream/main
         dout,
         q,
         k,
@@ -578,115 +430,15 @@ def _backward(ctx, dout, *grads):
         dv,
         ctx.softmax_scale,
         ctx.causal,
-        ctx.window_size[0],
-        ctx.window_size[1],
+        ctx.window_size,
         ctx.softcap,
         False, # deterministic
         ctx.sm_margin,
     )
-<<<<<<< HEAD
-    return softmax_d
-
-
-@_torch_register_fake_wrapper("flash_attn_v3::_flash_attn_backward")
-def _flash_attn_backward_fake(
-    dout: torch.Tensor,
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    out: torch.Tensor,
-    softmax_lse: torch.Tensor,
-    cu_seqlens_q: Optional[torch.Tensor],
-    cu_seqlens_k: Optional[torch.Tensor],
-    sequed_q: Optional[torch.Tensor],
-    sequed_k: Optional[torch.Tensor],
-    max_seqlen_q: Optional[int],
-    max_seqlen_k: Optional[int],
-    dq: Optional[torch.Tensor],
-    dk: Optional[torch.Tensor],
-    dv: Optional[torch.Tensor],
-    softmax_scale: Optional[float],
-    causal: bool,
-    window_size: Optional[List[int]] = None,
-    softcap: float = 0.0,
-    deterministic: bool = False,
-    sm_margin: int = 0,
-) -> torch.Tensor:
-    if window_size is None:
-        window_size = (-1, -1)
-
-    is_varlen_q = cu_seqlens_q is not None
-    is_varlen_k = cu_seqlens_q is not None
-    is_varlen = is_varlen_q or is_varlen_k or sequed_q is not None or sequed_k is not None
-
-    if not is_varlen_q:
-        batch_size = q.size(0)
-        seqlen_q = q.size(1)
-        seqlen_k = k.size(1)
-        total_q = batch_size * q.size(1)
-    else:
-        batch_size = cu_seqlens_q.size(0) - 1
-        total_q = q.size(0)
-        seqlen_q = max_seqlen_q
-        seqlen_k = max_seqlen_k
-
-    window_size_left, window_size_right = window_size
-    if window_size_left >= seqlen_k - 1:
-        window_size_left = -1
-
-    if window_size_right >= seqlen_q - 1:
-        window_size_right = -1
-
-    if causal:
-        window_size_right = 0
-
-    causal = window_size_left < 0 and window_size_right == 0
-
-    head_size = q.size(-1)
-    head_size_v = v.size(-1)
-    headdim = max(head_size, head_size_v)
-
-    # Hopper gpus uses cuda compute capabilities 9.0
-    cap = torch.cuda.get_device_capability(q.device)
-    arch = cap[0] * 10 + cap[1]
-
-    is_local = (window_size_left >= 0 or window_size_right >= 0) and not causal
-
-    if arch < 90:
-        raise ValueError(f"Only cuda compute capabilities 9.0 or newer are supported. Got {arch=}")
-
-    if headdim <= 64:
-        kBlockM_sm90 = 96 if (causal and softcap > 0.0) else 128
-    elif headdim <= 96:
-        kBlockM_sm90 = 64
-    elif headdim <= 128:
-        kBlockM_sm90 = 64 if (causal or is_local or softcap > 0.0) else 80
-    else:
-        kBlockM_sm90 = 64
-
-    kBlockM = kBlockM_sm90
-
-    num_heads = q.shape[-2]
-    seqlen_q_rounded = round_multiple(seqlen_q, kBlockM)
-
-    total_q_padded_rounded = round_multiple(total_q + batch_size * kBlockM, kBlockM)
-
-    dq = torch.empty_like(q) if dq is None else dq
-    dk = torch.empty_like(k) if dk is None else dk 
-    dv = torch.empty_like(v) if dv is None else dv
-
-    if not is_varlen:
-        softmax_d = torch.empty((batch_size, num_heads, seqlen_q_rounded), dtype=torch.float32, device=q.device)
-    else:
-        softmax_d = torch.empty((num_heads, total_q_padded_rounded), dtype=torch.float32, device=q.device)
-
-    return softmax_d
-=======
     return dq, dk, dv, *((None,) * 21)
 
 
 _flash_attn_forward.register_autograd(_backward, setup_context=setup_context)
->>>>>>> upstream/main
 
 
 
@@ -732,8 +484,7 @@ class FlashAttnQKVPackedFunc(torch.autograd.Function):
             q_descale, k_descale, v_descale,
             softmax_scale,
             causal=causal,
-            window_size_left=window_size[0],
-            window_size_right=window_size[1],
+            window_size=window_size,
             attention_chunk=attention_chunk,
             softcap=softcap,
             sm_margin=sm_margin,
@@ -779,8 +530,7 @@ class FlashAttnQKVPackedFunc(torch.autograd.Function):
             dv,
             ctx.softmax_scale,
             ctx.causal,
-            ctx.window_size[0],
-            ctx.window_size[1],
+            ctx.window_size,
             ctx.softcap,
             ctx.deterministic,
             ctx.sm_margin,
@@ -828,8 +578,7 @@ class FlashAttnFunc(torch.autograd.Function):
             q_descale, k_descale, v_descale,
             softmax_scale,
             causal=causal,
-            window_size_left=window_size[0],
-            window_size_right=window_size[1],
+            window_size=window_size,
             attention_chunk=attention_chunk,
             softcap=softcap,
             num_splits=num_splits,
@@ -867,8 +616,7 @@ class FlashAttnFunc(torch.autograd.Function):
             dv,
             ctx.softmax_scale,
             ctx.causal,
-            ctx.window_size[0],
-            ctx.window_size[1],
+            ctx.window_size,
             ctx.softcap,
             ctx.deterministic,
             ctx.sm_margin,
@@ -928,8 +676,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             q_descale, k_descale, v_descale,
             softmax_scale,
             causal=causal,
-            window_size_left=window_size[0],
-            window_size_right=window_size[1],
+            window_size=window_size,
             attention_chunk=attention_chunk,
             softcap=softcap,
             num_splits=num_splits,
@@ -972,8 +719,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             dv,
             ctx.softmax_scale,
             ctx.causal,
-            ctx.window_size[0],
-            ctx.window_size[1],
+            ctx.window_size,
             ctx.softcap,
             ctx.deterministic,
             ctx.sm_margin,
@@ -1148,7 +894,7 @@ def flash_attn_varlen_func(
     pack_gqa=None,
     deterministic=False,
     sm_margin=0,
-    return_attn_probs=False,
+    return_attn_probs=True,
 ):
     return FlashAttnVarlenFunc.apply(
         q,
@@ -1329,8 +1075,7 @@ def flash_attn_with_kvcache(
         q_descale, k_descale, v_descale,
         softmax_scale,
         causal=causal,
-        window_size_left=window_size[0],
-        window_size_right=window_size[1],
+        window_size=window_size,
         attention_chunk=attention_chunk,
         softcap=softcap,
         rotary_interleaved=rotary_interleaved,
@@ -1376,7 +1121,7 @@ def get_scheduler_metadata(
         page_size,
         max_seqlen_k_new,
         causal,
-        window_size[0], window_size[1],
+        window_size,
         attention_chunk,
         has_softcap,
         num_splits,

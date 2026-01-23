@@ -607,20 +607,12 @@ struct CollectiveMainloopBwdSm90 {
         auto [m_block_min, m_block_max] = BlockMN_t::get_m_block_min_max(
             seqlen_info, n_block, bidb, params.window_size_left,
             params.window_size_right, 0 /*sink_token_length*/);
-<<<<<<< HEAD
         m_block_min = cute::min(m_block_min, m_block_max);
 
         int const num_batch = params.num_batch;
         int const num_head = get<2>(params.shape_Q);
         int *lock_ptr = !Deterministic ? nullptr : params.dq_semaphore + bidb * num_head + bidh;
         using Barrier = RelaxedBarrier<cutlass::detail::SyncwarpSync>;
-=======
-        // It's possible to have m_block_max <= m_block_min. Exit early
-        // Though if local and deterministic, still need to increment dq semaphore
-        if constexpr ((Is_causal || Is_local || Varlen) && !(Is_local && Deterministic)) {
-            if (m_block_max <= m_block_min) { return; }
-        }
->>>>>>> upstream/main
 
         Tensor sdQ = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_dqacc.data()), SmemLayoutdQaccum{});
         static constexpr int dQ_TMA_num_bytes = CUTE_STATIC_V(size<0>(sdQ)) * sizeof(ElementAccum);
@@ -646,26 +638,15 @@ struct CollectiveMainloopBwdSm90 {
             }
         }
         int m_block = m_block_min;
-        constexpr int kBlockM = get<0>(TileShape_MNK{});
-        constexpr int kBlockN = get<1>(TileShape_MNK{});
-        int n_block_global_max = cute::ceil_div(seqlen_info.seqlen_k, kBlockN);
         #pragma unroll 2
         for (; m_block < m_block_max; ++m_block) {
             if constexpr (Deterministic) {
-<<<<<<< HEAD
                 Barrier::wait_eq(lock_ptr, threadIdx.x % cutlass::NumThreadsPerWarp, m_block * num_batch * num_head, n_block, token);
-=======
-                if constexpr(Is_causal) {
-                    int n_block_max_for_m_block = std::min(n_block_global_max, cute::ceil_div((m_block + 1) * kBlockM + seqlen_info.seqlen_k - seqlen_info.seqlen_q, kBlockN));
-                    Barrier::wait_eq(lock_ptr, threadIdx.x % cutlass::NumThreadsPerWarp, m_block * num_batch * num_head, n_block_max_for_m_block - 1 - n_block);
-                } else {
-                    Barrier::wait_eq(lock_ptr, threadIdx.x % cutlass::NumThreadsPerWarp, m_block * num_batch * num_head, n_block);
-                }
->>>>>>> upstream/main
             }
             #pragma unroll
             for (int warpgroup_idx = 0; warpgroup_idx < NumMmaWarpGroups; ++warpgroup_idx) {
                 cutlass::arch::NamedBarrier::sync(cutlass::NumThreadsPerWarpGroup + cutlass::NumThreadsPerWarp, static_cast<uint32_t>(BwdNamedBarriers::dQFullWG1) + warpgroup_idx /*id*/);  // sdQ full, to be written to gmem
+                cutlass::arch::fence_view_async_shared();
                 if (lane_predicate) {
                     SM90_BULK_REDUCE_ADD::copy(raw_pointer_cast(sdQ(_, warpgroup_idx).data()), raw_pointer_cast(gdQaccum(_, warpgroup_idx, m_block).data()), dQ_TMA_num_bytes, static_cast<uint64_t>(TMA::CacheHintSm90::EVICT_LAST));
                     tma_store_arrive();
@@ -688,17 +669,9 @@ struct CollectiveMainloopBwdSm90 {
                 cutlass::arch::NamedBarrier::arrive(cutlass::NumThreadsPerWarpGroup + cutlass::NumThreadsPerWarp, static_cast<uint32_t>(BwdNamedBarriers::dQEmptyWG1) + warpgroup_idx /*id*/);  // sdQ empty, ready to be written to
             });
         }
-<<<<<<< HEAD
         if constexpr (Deterministic) {
             if (m_block_min != m_block_max) {
                 Barrier::arrive_inc(lock_ptr, (1 + threadIdx.x) % cutlass::NumThreadsPerWarp, (m_block_max - 1) * num_batch * num_head, -1);
-=======
-        if constexpr (Is_local && Deterministic) {
-            int const m_block_global_max = cute::ceil_div(seqlen_info.seqlen_q, kBlockM);
-            #pragma unroll 2
-            for (; m_block < m_block_global_max; ++m_block) {
-                Barrier::arrive_inc(lock_ptr, threadIdx.x % cutlass::NumThreadsPerWarp, m_block * num_batch * num_head);
->>>>>>> upstream/main
             }
         }
         // This shouldn't be necessary. Kept here for debugging purpose.
@@ -836,8 +809,14 @@ struct CollectiveMainloopBwdSm90 {
         // If we want to split the stats among the 8 threads that share the same rows.
         static constexpr int kStatsPerThread = cute::ceil_div(decltype(size(tLSEsLSE))::value, 8);
 
+        auto consumer_try_wait = [](auto& pipeline, auto& smem_pipe_read) {
+            return pipeline.consumer_try_wait(smem_pipe_read);
+        };
         auto consumer_wait = [](auto& pipeline, auto& smem_pipe_read) {
             auto barrier_token = pipeline.consumer_try_wait(smem_pipe_read);
+            pipeline.consumer_wait(smem_pipe_read, barrier_token);
+        };
+        auto consumer_retry_wait = [](auto& pipeline, auto& smem_pipe_read, auto& barrier_token) {
             pipeline.consumer_wait(smem_pipe_read, barrier_token);
         };
 
@@ -879,8 +858,11 @@ struct CollectiveMainloopBwdSm90 {
         }
 
         auto bwd_step = [&](int m_block, auto mask_fn) {
+            PipelineState_dO smem_pipe_read_do_cur = cute::conditional_return<Q_dO_same_stages>(smem_pipe_read, smem_pipe_read_do);
             Tensor tSrS = partition_fragment_C(tiled_mma_SdP, select<!SdP_swapAB ? 0 : 1, !SdP_swapAB ? 1 : 0>(TileShape_MNK{}));
             consumer_wait(pipeline_q, smem_pipe_read);
+            auto do_token = consumer_try_wait(pipeline_do, smem_pipe_read_do_cur);
+
             flash::gemm</*zero_init=*/true, /*wg_wait=*/-1, /*SwapAB=*/SdP_swapAB>(tiled_mma_SdP, tSrQ(_, _, _, smem_pipe_read.index()), tSrK, tSrS);
             Tensor tLSErLSE = cute::conditional_return<!ShuffleLSE>(make_fragment_like(tLSEsLSE(_, _0{})), make_tensor<ElementAccum>(Int<kStatsPerThread>{}));
             if constexpr (!ShuffleLSE) {
@@ -893,8 +875,7 @@ struct CollectiveMainloopBwdSm90 {
                 }
             }
             Tensor tdPrdP = partition_fragment_C(tiled_mma_SdP, select<!SdP_swapAB ? 0 : 1, !SdP_swapAB ? 1 : 0>(TileShape_MNK{}));
-            PipelineState_dO smem_pipe_read_do_cur = cute::conditional_return<Q_dO_same_stages>(smem_pipe_read, smem_pipe_read_do);
-            consumer_wait(pipeline_do, smem_pipe_read_do_cur);
+            consumer_retry_wait(pipeline_do, smem_pipe_read_do_cur, do_token);
             flash::gemm</*zero_init=*/true, /*wg_wait=*/-1, /*SwapAB=*/SdP_swapAB>(tiled_mma_dP, tdPrdO(_, _, _, smem_pipe_read_do_cur.index()), tdPrV, tdPrdP);
             warpgroup_wait<1>();
             if constexpr (Has_softcap) { flash::apply_softcap(tSrS, params.softcap_val); }
@@ -1000,7 +981,6 @@ struct CollectiveMainloopBwdSm90 {
                     cutlass::arch::NamedBarrier::sync(cutlass::NumThreadsPerWarpGroup + cutlass::NumThreadsPerWarp, static_cast<uint32_t>(BwdNamedBarriers::dQEmptyWG1) + warp_group_idx /*id*/);  // sdQ full, to be written to gmem
                     Tensor taccdQrdQ = r2s_thr_copy_dQaccum.retile_S(tdQrdQ);
                     cute::copy(r2s_tiled_copy_dQaccum, taccdQrdQ, tdQsdQaccum);
-                    cutlass::arch::fence_view_async_shared();
                     cutlass::arch::NamedBarrier::arrive(cutlass::NumThreadsPerWarpGroup + cutlass::NumThreadsPerWarp, static_cast<uint32_t>(BwdNamedBarriers::dQFullWG1) + warp_group_idx /*id*/);  // sdQ full, to be written to gmem
                 } else {
                     // We can reuse r2s_thr_copy_dQaccum for this partitioning
