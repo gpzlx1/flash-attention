@@ -122,6 +122,10 @@ class AttentionMask:
     @property
     def seqlen_k(self) -> Int32:
         return self.seqlen_info.seqlen_k
+    
+    @property
+    def chunk_size(self) -> Int32:
+        return self.seqlen_info.chunk_size
 
     @cute.jit
     def apply_mask(
@@ -260,6 +264,13 @@ class AttentionMask:
                                 mma_m_idx, r % threads_per_row, width=threads_per_row
                             )
                         col_limit_right = row_idx + causal_row_offset
+                        if self.chunk_size > 0:
+                            kq_diff = self.seqlen_k - self.seqlen_q
+                            base_offset = causal_row_offset - 1 - kq_diff
+                            aligned_row = row_idx + kq_diff
+                            chunk_boundary = (aligned_row // self.chunk_size + 1) * self.chunk_size
+                            col_limit_right = chunk_boundary + base_offset
+
                         if const_expr(mask_seqlen):
                             col_limit_right = cutlass.min(col_limit_right, seqlenk_col_limit)
                         if const_expr(not r2p):
