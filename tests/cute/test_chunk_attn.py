@@ -43,11 +43,11 @@ def chunk_attn_native(q, k, v, chunk_size, valid_mask):
 @pytest.mark.parametrize("bsz", [1, 4, 7])
 @pytest.mark.parametrize("head_dim", [64, 96, 128])
 @pytest.mark.parametrize("chunk_size", [8, 32, 128])
-def test_chunk_attn(bsz, head_dim, chunk_size):
+@pytest.mark.parametrize("max_seqlen", [41, 1024, 8192])
+def test_chunk_attn(bsz, head_dim, chunk_size, max_seqlen):
     torch.cuda.empty_cache()
     torch.manual_seed(1234)
     torch.cuda.manual_seed(1234)
-    max_seqlen = 8192
     lengths = torch.arange(max_seqlen).expand(bsz, -1)
     batch_max_lens = torch.randint(8, max_seqlen, [bsz])
     valid_mask = (lengths < batch_max_lens.unsqueeze(1)).cuda()
@@ -67,12 +67,12 @@ def test_chunk_attn(bsz, head_dim, chunk_size):
     out_base = chunk_attn_native(q, k, v, chunk_size, valid_mask)
     out_base_rmpad = unpad_input(out_base, valid_mask)[0]
 
-    q_rmpad, _, cu_seqlens, max_seqlen_rmpad = unpad_input(q.detach().clone(), valid_mask)[:4]
-    k_rmpad = unpad_input(k.detach().clone(), valid_mask)[0]
-    v_rmpad = unpad_input(v.detach().clone(), valid_mask)[0]
-    q_rmpad.requires_grad_(True)
-    k_rmpad.requires_grad_(True)
-    v_rmpad.requires_grad_(True)
+    q_fa4 = q.detach().clone().requires_grad_(True)
+    k_fa4 = k.detach().clone().requires_grad_(True)
+    v_fa4 = v.detach().clone().requires_grad_(True)
+    q_rmpad, _, cu_seqlens, max_seqlen_rmpad = unpad_input(q_fa4, valid_mask)[:4]
+    k_rmpad = unpad_input(k_fa4, valid_mask)[0]
+    v_rmpad = unpad_input(v_fa4, valid_mask)[0]
 
     # chunk-attention
     out_chunk = flash_chunk_attn_varlen_func(
@@ -88,18 +88,21 @@ def test_chunk_attn(bsz, head_dim, chunk_size):
     )[0]
     torch.testing.assert_close(out_base_rmpad, out_chunk, atol=2e-3, rtol=2e-3)
 
-    # grad = torch.randn_like(out_base_rmpad)
-    # out_base_rmpad.backward(grad)
-    # out_chunk.backward(grad)
+    grad = torch.randn_like(out_base_rmpad)
+    out_base_rmpad.backward(grad)
+    out_chunk.backward(grad)
 
-    # torch.testing.assert_close(q.grad, q_flex.grad, atol=5e-3, rtol=5e-3)
-    # torch.testing.assert_close(k.grad, k_flex.grad, atol=5e-3, rtol=5e-3)
-    # torch.testing.assert_close(v.grad, v_flex.grad, atol=5e-3, rtol=5e-3)
-
-
-test_chunk_attn(bsz=1, head_dim=64, chunk_size=8)
+    torch.testing.assert_close(q.grad, q_fa4.grad, atol=5e-3, rtol=5e-3)
+    torch.testing.assert_close(k.grad, k_fa4.grad, atol=5e-3, rtol=5e-3)
+    torch.testing.assert_close(v.grad, v_fa4.grad, atol=5e-3, rtol=5e-3)
 
 
+test_chunk_attn(bsz=2, head_dim=64, chunk_size=16, max_seqlen=128)
+
+
+@pytest.mark.parametrize("n_head", [32])
+@pytest.mark.parametrize("head_dim", [128])
+@pytest.mark.parametrize("chunk_size", [32])
 def test_chunk_attn_perf(n_head, head_dim, chunk_size):
     torch.cuda.empty_cache()
     torch.manual_seed(1234)
