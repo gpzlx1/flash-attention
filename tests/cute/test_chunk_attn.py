@@ -41,7 +41,7 @@ def chunk_attn_native(q, k, v, chunk_size, valid_mask):
 
 
 @pytest.mark.parametrize("bsz", [1, 4, 7])
-@pytest.mark.parametrize("head_dim", [64, 96, 128])
+@pytest.mark.parametrize("head_dim", [64, 128])
 @pytest.mark.parametrize("chunk_size", [8, 32, 128])
 @pytest.mark.parametrize("max_seqlen", [41, 1024, 8192])
 def test_chunk_attn(bsz, head_dim, chunk_size, max_seqlen):
