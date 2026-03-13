@@ -934,6 +934,7 @@ def _flash_attn_bwd(
             num_aux_tensors,
             use_block_sparsity,
             block_sparse_broadcast_pattern,
+            chunk_size is None,
         )
     else:
         compile_key = (
