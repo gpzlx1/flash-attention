@@ -88,6 +88,8 @@ def test_chunk_attn(bsz, head_dim, chunk_size, max_seqlen):
     )[0]
     torch.testing.assert_close(out_base_rmpad, out_chunk, atol=2e-3, rtol=2e-3)
 
+    print("10000")
+
     grad = torch.randn_like(out_base_rmpad)
     out_base_rmpad.backward(grad)
     out_chunk.backward(grad)
