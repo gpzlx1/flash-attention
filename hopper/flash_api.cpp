@@ -918,7 +918,7 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
                      attention_chunk,
                      softcap,
                      sm_margin,
-                     chunk_size_.has_value() ? chunk_size_.value().data_ptr<int>() : nullptr);
+                     chunk_size_.has_value() ? chunk_size_.value().data_ptr() : nullptr);
     params.total_q = total_q;
     params.total_k = total_k;
     params.b_k = batch_size_k;
@@ -1533,7 +1533,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> mha_bwd(
                      softcap,
                      deterministic,
                      sm_margin,
-                     chunk_size_.has_value() ? chunk_size_.value().data_ptr<int>() : nullptr);
+                     chunk_size_.has_value() ? chunk_size_.value().data_ptr() : nullptr);
     params.total_q = total_q;
     params.total_k = total_k;
     params.softmax_lse_log2_ptr = softmax_lse_log2.data_ptr();
