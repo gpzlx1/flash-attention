@@ -1525,7 +1525,7 @@ def flash_chunk_attn_varlen_func(
     assert cu_seqlens_q is not None, "Chunk attention requires cu_seqlens_q"
     assert len(cu_seqlens_q) - 1 == len(chunk_size), "Chunk size must match number of sequences"
     assert causal, "Chunk attention only supports causal mode"
-    assert window_size == (None, None), "Chunk attention only supports global attention"
+    assert window_size == (None, None) or window_size == (-1, -1), "Chunk attention only supports global attention"
     return FlashAttnVarlenFunc.apply(
         q,
         k,

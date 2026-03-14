@@ -75,7 +75,8 @@ void set_params_fprop(Flash_fwd_params &params,
                       int window_size_right,
                       int attention_chunk,
                       const float softcap=0.f,
-                      const int sm_margin=0) {
+                      const int sm_margin=0,
+                      void *chunk_size_ptr=nullptr) {
 
     // Reset the parameters
     params = {};
@@ -166,6 +167,8 @@ void set_params_fprop(Flash_fwd_params &params,
     #ifdef FLASHATTENTION_DISABLE_LOCAL
         TORCH_CHECK(!params.is_local, "This flash attention build does not support local attention.");
     #endif
+    // chunk attention
+    params.chunk_size_ptr = static_cast<int *>(chunk_size_ptr);
 }
 
 void set_params_dgrad(Flash_bwd_params &params,
@@ -204,7 +207,8 @@ void set_params_dgrad(Flash_bwd_params &params,
                       int attention_chunk,
                       const float softcap=0.f,
                       bool deterministic=false,
-                      int const sm_margin=0) {
+                      int const sm_margin=0,
+                      void *chunk_size_ptr=nullptr) {
 
     set_params_fprop(params,
                      b, seqlen_q, seqlen_k, seqlen_q_rounded, seqlen_k_rounded, h, h_k, d, d_rounded,
@@ -220,7 +224,8 @@ void set_params_dgrad(Flash_bwd_params &params,
                      window_size_right,
                      attention_chunk,
                      softcap,
-                     sm_margin);
+                     sm_margin,
+                     chunk_size_ptr);
 
     // Set the pointers and strides.
     params.do_ptr = dout.data_ptr();
@@ -705,7 +710,8 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         std::optional<at::Tensor> scheduler_metadata_,  // (b + 1)
         int64_t num_splits,
         std::optional<bool> pack_gqa_,
-        int64_t sm_margin
+        int64_t sm_margin,
+        std::optional<at::Tensor> chunk_size_
         ) {
 
     auto dprops = at::cuda::getCurrentDeviceProperties();
@@ -911,7 +917,8 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
                      window_size_right,
                      attention_chunk,
                      softcap,
-                     sm_margin);
+                     sm_margin,
+                     chunk_size_.has_value() ? chunk_size_.value().data_ptr<int>() : nullptr);
     params.total_q = total_q;
     params.total_k = total_k;
     params.b_k = batch_size_k;
@@ -1287,7 +1294,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> mha_bwd(
     int64_t window_size_right,
     double softcap,
     bool deterministic,
-    int64_t sm_margin
+    int64_t sm_margin,
+    std::optional<at::Tensor> chunk_size_
 ) {
 
     #ifdef FLASHATTENTION_DISABLE_BACKWARD
@@ -1524,7 +1532,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> mha_bwd(
                      0,  // attention_chunk
                      softcap,
                      deterministic,
-                     sm_margin);
+                     sm_margin,
+                     chunk_size_.has_value() ? chunk_size_.value().data_ptr<int>() : nullptr);
     params.total_q = total_q;
     params.total_k = total_k;
     params.softmax_lse_log2_ptr = softmax_lse_log2.data_ptr();
@@ -1707,7 +1716,8 @@ TORCH_LIBRARY(flash_attn_3, m) {
         "Tensor? scheduler_metadata = None,"
         "int num_splits = 0,"
         "bool? pack_gqa = None,"
-        "int sm_margin = 0) -> (Tensor(out!), Tensor, Tensor, Tensor)");
+        "int sm_margin = 0,"
+        "Tensor? chunk_size = None) -> (Tensor(out!), Tensor, Tensor, Tensor)");
     m.def("bwd("
         "Tensor dout,"
         "Tensor q,"
@@ -1730,7 +1740,8 @@ TORCH_LIBRARY(flash_attn_3, m) {
         "int window_size_right = -1,"
         "float softcap = 0.0,"
         "bool deterministic = False,"
-        "int sm_margin = 0) -> (Tensor, Tensor, Tensor, Tensor, Tensor)");
+        "int sm_margin = 0,"
+        "Tensor? chunk_size = None) -> (Tensor, Tensor, Tensor, Tensor, Tensor)");
     m.def("fwd_combine("
         "Tensor out_partial,"
         "Tensor lse_partial,"

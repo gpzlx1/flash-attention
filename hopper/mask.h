@@ -24,12 +24,13 @@ struct Mask {
     int const window_size_left, window_size_right, sink_token_length;
     cutlass::FastDivmod const attention_chunk_divmod;
     cutlass::FastDivmod const qhead_per_khead_divmod;
+    int const chunk_size;
 
     CUTLASS_DEVICE
     Mask(const int thread_idx, const int seqlen_q, const int seqlen_k,
          const int window_size_left, const int window_size_right, const int sink_token_length,
          cutlass::FastDivmod const &attention_chunk_divmod,
-         cutlass::FastDivmod const &qhead_per_khead_divmod)
+         cutlass::FastDivmod const &qhead_per_khead_divmod, const int chunk_size)
         : thread_idx(thread_idx)
         , seqlen_q(seqlen_q)
         , seqlen_k(seqlen_k)
@@ -38,6 +39,7 @@ struct Mask {
         , sink_token_length(sink_token_length)
         , attention_chunk_divmod(attention_chunk_divmod)
         , qhead_per_khead_divmod(qhead_per_khead_divmod)
+        , chunk_size(chunk_size)
     {
     };
 
@@ -92,9 +94,18 @@ struct Mask {
                         int const row_idx = !PackGQA
                             ? get<Row>(tScS_rowcol(m, _0{})) + m_block * kBlockM
                             :  __shfl_sync(0xffffffff, mma_m_idx, m % kMmaThreadsPerRow, kMmaThreadsPerRow);
-                        int const col_limit_right = !Seqlenk_mask
-                            ? row_idx + causal_row_offset
-                            : __viaddmin_s32(row_idx, causal_row_offset, seqlenk_col_limit);
+                        int col_limit_right = row_idx + causal_row_offset;
+                        if (chunk_size > 0) {
+                             int const kq_diff = seqlen_k - seqlen_q;
+                             int const base_offset = causal_row_offset - 1 - kq_diff;
+                             int const aligned_row = row_idx + kq_diff;
+                             int const chunk_boundary = (aligned_row / chunk_size + 1) * chunk_size;
+                             int const col_limit_right_chunk = chunk_boundary + base_offset;
+                             col_limit_right = max(col_limit_right, col_limit_right_chunk);
+                        }
+                        if constexpr (Seqlenk_mask) {
+                             col_limit_right = min(col_limit_right, seqlenk_col_limit);
+                        }
                         #pragma unroll
                         for (int n = 0; n < size<1>(tSrS_rowcol); ++n) {
                             if (int(get<Col>(t0ScS_rowcol(_0{}, n))) >= col_limit_right) { tSrS_rowcol(m, n) = -INFINITY; }
@@ -135,7 +146,14 @@ struct Mask {
                         int const col0 = int(get<Col>(t0ScS_rowcol(_0{}, n)));
                         // If col0 is beyond the column limit, we want to mask out the entire column, by setting
                         // row limit to be kBlockM.
-                        int const row_limit_top = col0 >= seqlenk_col_limit ? kBlockM : col0 - causal_row_offset;
+                        int row_limit_base = col0 - causal_row_offset;
+                        if (chunk_size > 0) {
+                             int const key_global = col0 + thread_col_offset + n_block * kBlockN;
+                             int const chunk_start = (key_global / chunk_size) * chunk_size;
+                             int const row_limit_base_chunk = chunk_start - (n_block * kBlockN + thread_col_offset) - causal_row_offset;
+                             row_limit_base = std::min(row_limit_base, row_limit_base_chunk);
+                        }
+                        int const row_limit_top = col0 >= seqlenk_col_limit ? kBlockM : row_limit_base;
                         #pragma unroll
                         for (int m = 0; m < size<0>(tSrS_rowcol); ++m) {
                             if (int(get<Row>(t0ScS_rowcol(m, _0{}))) < row_limit_top) { tSrS_rowcol(m, n) = -INFINITY; }
