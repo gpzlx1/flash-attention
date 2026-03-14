@@ -86,17 +86,15 @@ def test_chunk_attn(bsz, head_dim, chunk_size, max_seqlen):
         max_seqlen_k=max_seqlen_rmpad,
         causal=True,
     )[0]
-    # torch.testing.assert_close(out_base_rmpad, out_chunk, atol=2e-3, rtol=2e-3)
+    torch.testing.assert_close(out_base_rmpad, out_chunk, atol=2e-3, rtol=2e-3)
 
-    # print("10000")
+    grad = torch.randn_like(out_base_rmpad)
+    out_base_rmpad.backward(grad)
+    out_chunk.backward(grad)
 
-    # grad = torch.randn_like(out_base_rmpad)
-    # out_base_rmpad.backward(grad)
-    # out_chunk.backward(grad)
-
-    # torch.testing.assert_close(q.grad, q_fa4.grad, atol=5e-3, rtol=5e-3)
-    # torch.testing.assert_close(k.grad, k_fa4.grad, atol=5e-3, rtol=5e-3)
-    # torch.testing.assert_close(v.grad, v_fa4.grad, atol=5e-3, rtol=5e-3)
+    torch.testing.assert_close(q.grad, q_fa4.grad, atol=3e-3, rtol=3e-3)
+    torch.testing.assert_close(k.grad, k_fa4.grad, atol=3e-3, rtol=3e-3)
+    torch.testing.assert_close(v.grad, v_fa4.grad, atol=3e-3, rtol=3e-3)
 
 
 test_chunk_attn(bsz=2, head_dim=64, chunk_size=16, max_seqlen=128)
@@ -124,12 +122,12 @@ def test_chunk_attn_perf(n_head, head_dim, chunk_size):
     tflops = 2 * 2 * scale * seqlens * seqlens * n_head * head_dim / 1e12
 
     for _ in range(warmup):
-        flash_attn_varlen_func(q, k, v, cu_seqlens, cu_seqlens, causal=causal)
+        flash_attn_varlen_func(q, k, v, cu_seqlens, cu_seqlens, max_seqlen_q=seqlens, max_seqlen_k=seqlens, causal=causal)
 
     torch.cuda.synchronize()
     start = time.time()
     for _ in range(repeat):
-        flash_attn_varlen_func(q, k, v, cu_seqlens, cu_seqlens, causal=causal)
+        flash_attn_varlen_func(q, k, v, cu_seqlens, cu_seqlens, max_seqlen_q=seqlens, max_seqlen_k=seqlens, causal=causal)
     torch.cuda.synchronize()
     t = (time.time() - start) / repeat
     print(f'flash_attn_varlen_func time: {t*1000:.4f} ms, TFLOPS: {tflops / t:.4f}')
@@ -137,12 +135,12 @@ def test_chunk_attn_perf(n_head, head_dim, chunk_size):
     chunk_size_tensor = torch.tensor([chunk_size], dtype=torch.int32, device='cuda')
     tflops_chunk = 2 * 2 * 0.5 * n_head * head_dim * (seqlens * seqlens + chunk_size * seqlens) / 1e12
     for _ in range(warmup):
-        flash_chunk_attn_varlen_func(q, k, v, chunk_size_tensor, cu_seqlens, cu_seqlens, causal=True)
+        flash_chunk_attn_varlen_func(q, k, v, chunk_size_tensor, cu_seqlens, cu_seqlens, max_seqlen_q=seqlens, max_seqlen_k=seqlens, causal=True)
 
     torch.cuda.synchronize()
     start = time.time()
     for _ in range(repeat):
-        flash_chunk_attn_varlen_func(q, k, v, chunk_size_tensor, cu_seqlens, cu_seqlens, causal=True)
+        flash_chunk_attn_varlen_func(q, k, v, chunk_size_tensor, cu_seqlens, cu_seqlens, max_seqlen_q=seqlens, max_seqlen_k=seqlens, causal=True)
     torch.cuda.synchronize()
     t = (time.time() - start) / repeat
     print(f'flash_chunk_attn_varlen_func time: {t*1000:.4f} ms, TFLOPS: {tflops_chunk / t:.4f}')
