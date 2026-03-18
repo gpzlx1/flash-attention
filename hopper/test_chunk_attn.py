@@ -58,7 +58,7 @@ def chunk_attn_native(q, k, v, chunk_size, valid_mask):
 
 @pytest.mark.parametrize("bsz", [1, 4, 7])
 @pytest.mark.parametrize("head_dim", [64, 128])
-@pytest.mark.parametrize("chunk_size", [8, 32, 128])
+@pytest.mark.parametrize("chunk_size", [8, 40, 60, 128, 300, 500])
 @pytest.mark.parametrize("max_seqlen", [41, 1024, 8192])
 def test_chunk_attn(bsz, head_dim, chunk_size, max_seqlen):
     torch.cuda.empty_cache()
@@ -113,7 +113,7 @@ def test_chunk_attn(bsz, head_dim, chunk_size, max_seqlen):
     torch.testing.assert_close(v.grad, v_fa4.grad, atol=3e-3, rtol=3e-3)
 
 
-test_chunk_attn(bsz=2, head_dim=64, chunk_size=16, max_seqlen=128)
+test_chunk_attn(bsz=1, head_dim=64, chunk_size=3, max_seqlen=256)
 
 
 @pytest.mark.parametrize("bsz", [1, 4, 7])
@@ -129,9 +129,9 @@ def test_chunk_attn_per_batch_chunk_size(bsz, head_dim, max_seqlen):
     valid_mask = (lengths < batch_max_lens.unsqueeze(1)).cuda()
     
     # Generate different chunk sizes for each batch
-    chunk_sizes = torch.randint(1, 6, [bsz]).tolist()
+    chunk_sizes = torch.randint(1, 200, [bsz]).tolist()
     chunk_size_tensor = torch.tensor(chunk_sizes, device="cuda", dtype=torch.int32)
-    chunk_size_tensor = torch.exp2(chunk_size_tensor).to(torch.int32)
+    # chunk_size_tensor = torch.exp2(chunk_size_tensor).to(torch.int32)
 
     num_q_head = 8
     num_kv_head = 2

@@ -30,6 +30,9 @@ struct BlockMN {
             if (Is_local && attention_chunk_divmod.divisor > 0) {
                 n_idx_right = std::min(n_idx_right, flash::round_up(attention_chunk_divmod, n_idx));
             }
+            if (Is_causal && seqlen_info.chunk_size > 0) {
+                n_idx_right = ((n_idx - 1) / seqlen_info.chunk_size + 1) * seqlen_info.chunk_size;
+            }
             n_block_max = std::min(n_block_max, cute::ceil_div(n_idx_right, kBlockN));
         }
         int n_block_min = 0;
@@ -95,7 +98,13 @@ struct BlockMN {
         }
         int m_block_min = 0;
         if constexpr (Is_causal || Is_local) {
-            m_block_min = std::max(m_block_min, (n_block * kBlockN + seqlen_q - seqlen_k - window_size_right) / kBlockM);
+            int n_idx_min = n_block * kBlockN;
+            int m_idx = n_idx_min + seqlen_q - seqlen_k;
+            int m_idx_right = !Is_local ? m_idx : m_idx - window_size_right;
+            if (Is_causal && seqlen_info.chunk_size > 0) {
+                m_idx_right = (m_idx / seqlen_info.chunk_size) * seqlen_info.chunk_size;
+            }
+            m_block_min = std::max(m_block_min, m_idx_right / kBlockM);
         }
         return {m_block_min, m_block_max};
     }
