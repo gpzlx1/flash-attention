@@ -262,13 +262,6 @@ class AttentionMask:
                                 mma_m_idx, r % threads_per_row, width=threads_per_row
                             )
                         col_limit_right = row_idx + causal_row_offset
-                        if self.chunk_size > 0:
-                            kq_diff = self.seqlen_k - self.seqlen_q
-                            base_offset = causal_row_offset - 1 - kq_diff
-                            aligned_row = row_idx + kq_diff
-                            chunk_boundary = (aligned_row // self.chunk_size + 1) * self.chunk_size
-                            col_limit_right = chunk_boundary + base_offset
-
                         if const_expr(mask_seqlen):
                             col_limit_right = cutlass.min(col_limit_right, seqlenk_col_limit)
                         if const_expr(not r2p):
@@ -328,15 +321,10 @@ class AttentionMask:
                         col0 = t0ScS_mn[0, c][COL]
                         # If col0 is beyond the column limit, we want to mask out the entire
                         # column, by setting row limit to be self.tile_m.
-                        row_limit_base = col0 - causal_row_offset
-                        if self.chunk_size > 0:
-                            key_global = col0 + thr_col_offset + n_block * self.tile_n
-                            chunk_start = (key_global // self.chunk_size) * self.chunk_size
-                            row_limit_base = chunk_start - (n_block * self.tile_n + thr_col_offset) - causal_row_offset
                         row_limit_top = (
                             self.tile_m
                             if col0 >= seqlenk_col_limit and mask_seqlen
-                            else row_limit_base
+                            else col0 - causal_row_offset
                         )
                         for r in cutlass.range(cute.size(tScS_mn.shape[0]), unroll_full=True):
                             acc_S_mn[r, c] = (
