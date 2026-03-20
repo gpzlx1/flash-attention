@@ -33,14 +33,17 @@ struct SeqlenInfoQK {
 
     int const offset_q, offset_k, offset_q_padded;
     int const seqlen_q, seqlen_k;
+    int const chunk_size;
 
     CUTLASS_DEVICE
     SeqlenInfoQK(int const bidb, int const seqlen_q_static, int const seqlen_k_static,
                  int const* const cu_seqlens_q, int const* const cu_seqlens_k,
-                 int const* const seqused_q, int const* const seqused_k
+                 int const* const seqused_q, int const* const seqused_k,
+                 int const* const chunk_size_ptr=nullptr
                  )
         : offset_q(!Varlen || cu_seqlens_q == nullptr ? 0 : cu_seqlens_q[bidb])
         , offset_k(!Varlen || cu_seqlens_k == nullptr ? 0 : cu_seqlens_k[bidb])
+        , chunk_size(chunk_size_ptr == nullptr ? -1 : chunk_size_ptr[bidb])
         // If varlen, the layout for dPSum, LSE_log2, and dQaccum is that we pad each sequence in the batch
         // by an extra kBlockM, so that the write for each sequence doesn't touch the next sequence.
         // Sequence i starts at cu_seqlens[i] + i * kBlockM and ends at cu_seqlens[i + 1] + i * kBlockM
@@ -65,12 +68,13 @@ struct SeqlenInfoQKNewK {
     int const leftpad_k;
     int const offset_q, offset_k, offset_k_new;
     int const seqlen_q, seqlen_k_og, seqlen_k_new, seqlen_k, seqlen_rotary;
+    int const chunk_size;
 
     CUTLASS_DEVICE
     SeqlenInfoQKNewK(int const bidb, int const seqlen_q_static, int const seqlen_k_static, int const shape_K_new_0,
                      int const* const cu_seqlens_q, int const* const cu_seqlens_k, int const* const cu_seqlens_k_new,
                      int const* const seqused_q, int const* const seqused_k, int const* const ptr_leftpad_k,
-                     int const* const seqlens_rotary
+                     int const* const seqlens_rotary, int const* const chunk_size_ptr=nullptr
                      )
         : leftpad_k(ptr_leftpad_k ? ptr_leftpad_k[bidb] : 0)
         , offset_q(!Varlen || cu_seqlens_q == nullptr ? 0 : cu_seqlens_q[bidb])
@@ -87,6 +91,7 @@ struct SeqlenInfoQKNewK {
                        : (cu_seqlens_k_new ? cu_seqlens_k_new[bidb + 1] - cu_seqlens_k_new[bidb] : shape_K_new_0))
         , seqlen_k(!AppendKV ? seqlen_k_og : seqlen_k_og + seqlen_k_new)
         , seqlen_rotary(!AppendKV || !seqlens_rotary ? seqlen_k_og + leftpad_k : seqlens_rotary[bidb])
+        , chunk_size(chunk_size_ptr == nullptr ? -1 : chunk_size_ptr[bidb])
     {
     }
 

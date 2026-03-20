@@ -165,6 +165,8 @@ struct Flash_fwd_params : public Qkv_params {
 
     int arch;
     int num_sm;
+    // chunk attention
+    int * __restrict__ chunk_size_ptr;
 };
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////

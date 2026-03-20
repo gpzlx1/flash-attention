@@ -122,6 +122,10 @@ class AttentionMask:
     @property
     def seqlen_k(self) -> Int32:
         return self.seqlen_info.seqlen_k
+    
+    @property
+    def chunk_size(self) -> Int32:
+        return self.seqlen_info.chunk_size
 
     @cute.jit
     def apply_mask(
@@ -171,9 +175,7 @@ class AttentionMask:
                 else:
                     mask_r2p(acc_S_mn, seqlenk_col_limit, arch=90)
 
-        elif const_expr(
-            not mask_causal and not mask_local and mask_mod is not None
-        ):  # FlexAttention mask mod
+        elif const_expr(not mask_causal and not mask_local and mask_mod is not None):  # FlexAttention mask mod
             nrow = const_expr(cute.size(tScS_mn.shape[0]))
             ncol = const_expr(cute.size(tScS_mn.shape[1]))
             has_fastdiv = const_expr(
@@ -449,6 +451,12 @@ class AttentionMask:
                 row_idx = row_idx // self.qhead_per_kvhead_packgqa
             if const_expr(mask_causal):
                 col_limit_right = row_idx + causal_row_offset
+                if self.chunk_size > 0:
+                    kq_diff = self.seqlen_k - self.seqlen_q
+                    base_offset = causal_row_offset - 1 - kq_diff
+                    aligned_row = row_idx + kq_diff
+                    chunk_boundary = (aligned_row // self.chunk_size + 1) * self.chunk_size
+                    col_limit_right = chunk_boundary + base_offset
                 if const_expr(mask_seqlen):
                     col_limit_right = cutlass.min(col_limit_right, seqlenk_col_limit)
                 # if cute.arch.thread_idx()[0] % 32 == 0:
@@ -619,6 +627,21 @@ class AttentionMask:
                 # if tidx < 32:
                 #     cute.printf("tidx = {}, {} {}, {} {}", tidx, tScS_t2r[0][0], tScS_t2r[0][1], tScS_t2r[1][0], tScS_t2r[1][1])
                 row_limit_top = causal_offset
+                if self.chunk_size > 0:
+                    # Backward pass chunk attention: adjust row_limit_top based on chunk boundary
+                    # In transposed coordinates, ROW corresponds to Q, COL corresponds to KV
+                    # We need to compute the chunk boundary similar to forward pass
+                    kq_diff = self.seqlen_k - self.seqlen_q
+                    # col_idx corresponds to KV position in forward pass
+                    col_idx = tScS_t2r[0][COL] + n_block * self.tile_n
+                    if const_expr(self.qhead_per_kvhead_packgqa != 1):
+                        col_idx = col_idx // self.qhead_per_kvhead_packgqa
+                    # aligned_col is the position adjusted by kq_diff
+                    aligned_col = col_idx + kq_diff
+                    # chunk_boundary is the start of the chunk containing aligned_col
+                    chunk_boundary = (aligned_col // self.chunk_size) * self.chunk_size
+                    # Adjust row_limit_top to allow attention within the same chunk
+                    row_limit_top = causal_offset - kq_diff + chunk_boundary - col_idx
                 if const_expr(mask_seqlen):
                     # If col is beyond the column limit, we want to mask out the entire
                     # column, by setting row limit to be self.tile_m.

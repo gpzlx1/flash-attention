@@ -13,7 +13,6 @@
 
 #include "seqlen.h"
 #include "mask.h"
-#include "mask.h"
 #include "softmax.h"
 #include "utils.h"
 
@@ -306,6 +305,7 @@ struct CollectiveMainloopBwdSm80 {
         int const* const cu_seqlens_k = nullptr;
         int const* const seqused_q = nullptr;
         int const* const seqused_k = nullptr;
+        int const* const chunk_size_ptr = nullptr;
     };
 
     // Device side kernel params
@@ -341,6 +341,7 @@ struct CollectiveMainloopBwdSm80 {
         int const *const cu_seqlens_k = nullptr;
         int const *const seqused_q = nullptr;
         int const *const seqused_k = nullptr;
+        int const *const chunk_size_ptr = nullptr;
     };
 
     static Params
@@ -370,7 +371,7 @@ struct CollectiveMainloopBwdSm80 {
                 args.window_size_left, args.window_size_right, attention_chunk_divmod,
                 !Has_softcap ? 0.f : args.softmax_scale / args.softcap_val,
                 args.num_batch, args.dq_semaphore,
-                args.cu_seqlens_q, args.cu_seqlens_k, args.seqused_q, args.seqused_k};
+                args.cu_seqlens_q, args.cu_seqlens_k, args.seqused_q, args.seqused_k, args.chunk_size_ptr};
     }
 
     template <typename SharedStorage, typename FrgTensordKV>
@@ -389,7 +390,7 @@ struct CollectiveMainloopBwdSm80 {
         int bidb = get<2>(block_coord);
         SeqlenInfo_t seqlen_info{
             bidb, get<0>(params.shape_Q), size<0>(params.shape_K),
-            params.cu_seqlens_q, params.cu_seqlens_k, params.seqused_q, params.seqused_k
+            params.cu_seqlens_q, params.cu_seqlens_k, params.seqused_q, params.seqused_k, params.chunk_size_ptr
         };
         auto m_block_min_max = BlockMN_t::get_m_block_min_max(
             seqlen_info, n_block, bidb,
@@ -541,10 +542,11 @@ struct CollectiveMainloopBwdSm80 {
 
         int const seqlen_q = seqlen_info.seqlen_q;
         int const seqlen_k = seqlen_info.seqlen_k;
+        int const chunk_size = seqlen_info.chunk_size;
 
         flash::Mask<kBlockM, kBlockN, false /*PackGQA*/, TiledMmaSdP, SdP_swapAB> mask(
             thread_idx, seqlen_q, seqlen_k, params.window_size_left, params.window_size_right, 0 /*sink_token_length*/,
-            params.attention_chunk_divmod, params.qhead_per_khead_divmod
+            params.attention_chunk_divmod, params.qhead_per_khead_divmod, chunk_size
         );
 
         {
