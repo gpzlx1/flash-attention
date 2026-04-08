@@ -10,11 +10,12 @@ def install_wheel(wheel_path):
     subprocess.check_call([sys.executable, '-m', 'pip', 'install', wheel_path, '--no-deps'])
 
 
-# 自动寻找当前目录下的wheel文件
-wheel_files = glob('*.whl')
+# 自动寻找当前目录下的 wheel 文件并全部安装（FA2/FA3/FA4 可能有多份）
+wheel_files = sorted(glob('*.whl'))
 
 if wheel_files:
-    install_wheel(wheel_files[0])
+    for path in wheel_files:
+        install_wheel(path)
 else:
     raise FileNotFoundError("No wheel file found in package.")
 
