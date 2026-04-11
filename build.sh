@@ -73,9 +73,9 @@ fi
 
 # fa3 (hopper / flash_attn_3). Default: build unless CUSTOM_ENABLE_FA3=0
 if [ "${CUSTOM_ENABLE_FA3:-1}" != "0" ]; then
-export FLASH_ATTENTION_DISABLE_FP16="TRUE"
-export MAX_JOBS=${CUSTOM_FA3_MAX_JOBS:-12}
-export MAX_NVCC_THREADS=${CUSTOM_FA3_NVCC_THTREADS:=8}
+    export FLASH_ATTENTION_DISABLE_FP16="TRUE"
+    export MAX_JOBS=${CUSTOM_FA3_MAX_JOBS:-12}
+    export MAX_NVCC_THREADS=${CUSTOM_FA3_NVCC_THTREADS:=8}
     (cd "$REPO_ROOT/hopper" && python3 setup.py bdist_wheel)
     cp -f "$REPO_ROOT/hopper/dist"/*.whl "$REPO_ROOT/output/"
     built_any=true
