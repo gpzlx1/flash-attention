@@ -58,7 +58,12 @@ built_any=false
 
 # fa2
 if [ "$CUSTOM_ENABLE_FA2" == "1" ]; then
-    export FLASH_ATTN_CUDA_ARCHS="80;90;100"
+    NVCC=$(which nvcc 2>/dev/null || echo "/usr/local/cuda/bin/nvcc")
+    if [ -x "$NVCC" ] && "$NVCC" --list-gpu-arch 2>/dev/null | grep -q "compute_100"; then
+        export FLASH_ATTN_CUDA_ARCHS="80;90;100"
+    else
+        export FLASH_ATTN_CUDA_ARCHS="80;90"
+    fi
     export MAX_JOBS=${CUSTOM_FA2_MAX_JOBS:-20}
     export MAX_NVCC_THREADS=${CUSTOM_FA2_NVCC_THTREADS:=2}
     python3 "$REPO_ROOT/setup.py" bdist_wheel
