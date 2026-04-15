@@ -31,16 +31,16 @@ if [ "$ENABLE_FA2" == "0" ] && [ "$ENABLE_FA3" == "0" ] && [ "$ENABLE_FA4" == "0
     exit 1
 fi
 
-if [ -n "${BYTED_TORCH_VERSION:-}" ]; then
-    echo "build.sh: BYTED_TORCH_VERSION=${BYTED_TORCH_VERSION}, installing byted-torch ..."
+if [ -n "${CUSTOM_BYTED_TORCH_VERSION:-}" ]; then
+    echo "build.sh: CUSTOM_BYTED_TORCH_VERSION=${CUSTOM_BYTED_TORCH_VERSION}, installing byted-torch ..."
     pip3 install requests -i http://bytedpypi.byted.org/simple --trusted-host bytedpypi.byted.org
-    pip3 install --no-cache-dir --no-build-isolation "byted-torch==${BYTED_TORCH_VERSION}" \
+    pip3 install --no-cache-dir --no-build-isolation "byted-torch==${CUSTOM_BYTED_TORCH_VERSION}" \
         -i http://bytedpypi.byted.org/simple --trusted-host bytedpypi.byted.org
 fi
 
 if ! python3 -c "import torch" 2>/dev/null; then
-    echo "build.sh: torch is not installed and BYTED_TORCH_VERSION is not set." >&2
-    echo "Please either install torch manually or set BYTED_TORCH_VERSION to install byted-torch automatically." >&2
+    echo "build.sh: torch is not installed and CUSTOM_BYTED_TORCH_VERSION is not set." >&2
+    echo "Please either install torch manually or set CUSTOM_BYTED_TORCH_VERSION to install byted-torch automatically." >&2
     exit 1
 fi
 
