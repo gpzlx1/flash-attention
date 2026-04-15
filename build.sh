@@ -24,7 +24,7 @@ fi
 
 ENABLE_FA2=${CUSTOM_ENABLE_FA2:-1}
 ENABLE_FA3=${CUSTOM_ENABLE_FA3:-1}
-ENABLE_FA4=${CUSTOM_ENABLE_FA4:-0}
+ENABLE_FA4=${CUSTOM_ENABLE_FA4:-1}
 
 if [ "$ENABLE_FA2" == "0" ] && [ "$ENABLE_FA3" == "0" ] && [ "$ENABLE_FA4" == "0" ]; then
     echo "build.sh: all of CUSTOM_ENABLE_FA2, CUSTOM_ENABLE_FA3, CUSTOM_ENABLE_FA4 are set to 0. Nothing to build." >&2
