@@ -13,7 +13,7 @@ if [ "$ARCH" == "x86_64" ]; then
     MACHINE_TYPE="x86"
     export FLASH_ATTN_CUDA_ARCHS="80;90"
     export TORCH_CUDA_ARCH_LIST="8.0;9.0"
-    DEFAULT_MAX_JOBS=${CUSTOM_X86_MAX_JOBS:-64}
+    DEFAULT_MAX_JOBS=${CUSTOM_X86_MAX_JOBS:-48}
 elif [ "$ARCH" == "aarch64" ]; then
     MACHINE_TYPE="arm"
     export FLASH_ATTN_CUDA_ARCHS="100"
@@ -40,6 +40,12 @@ fi
 
 if [ -n "${CUSTOM_BYTED_TORCH_VERSION:-}" ]; then
     echo "build.sh: CUSTOM_BYTED_TORCH_VERSION=${CUSTOM_BYTED_TORCH_VERSION}, installing byted-torch ..."
+    
+    # Clean up corrupted packages to prevent "uninstall-no-record-file" errors
+    pip3 show torch byted-torch 2>/dev/null | awk '/^Location:/ {print $2}' | sort -u | while read -r loc; do
+        rm -rf "$loc"/torch "$loc"/torch-[0-9]* "$loc"/byted_torch "$loc"/byted_torch-[0-9]* "$loc"/byted-torch-[0-9]*
+    done
+    
     pip3 uninstall -y torch byted-torch 2>/dev/null || true
     pip3 install requests -i http://bytedpypi.byted.org/simple --trusted-host bytedpypi.byted.org
     pip3 install --no-cache-dir --no-build-isolation "byted-torch==${CUSTOM_BYTED_TORCH_VERSION}" \
