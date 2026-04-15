@@ -12,11 +12,13 @@ ARCH=$(uname -m)
 if [ "$ARCH" == "x86_64" ]; then
     MACHINE_TYPE="x86"
     export FLASH_ATTN_CUDA_ARCHS="80;90"
-    DEFAULT_MAX_JOBS=32
+    export TORCH_CUDA_ARCH_LIST="8.0;9.0"
+    DEFAULT_MAX_JOBS=${CUSTOM_X86_MAX_JOBS:-48}
 elif [ "$ARCH" == "aarch64" ]; then
     MACHINE_TYPE="arm"
     export FLASH_ATTN_CUDA_ARCHS="100"
-    DEFAULT_MAX_JOBS=16
+    export TORCH_CUDA_ARCH_LIST="10.0"
+    DEFAULT_MAX_JOBS=${CUSTOM_ARM_MAX_JOBS:-20}
 else
     echo "build.sh: unsupported architecture: $ARCH" >&2
     exit 1
@@ -33,6 +35,7 @@ fi
 
 if [ -n "${CUSTOM_BYTED_TORCH_VERSION:-}" ]; then
     echo "build.sh: CUSTOM_BYTED_TORCH_VERSION=${CUSTOM_BYTED_TORCH_VERSION}, installing byted-torch ..."
+    pip3 uninstall -y torch byted-torch 2>/dev/null || true
     pip3 install requests -i http://bytedpypi.byted.org/simple --trusted-host bytedpypi.byted.org
     pip3 install --no-cache-dir --no-build-isolation "byted-torch==${CUSTOM_BYTED_TORCH_VERSION}" \
         -i http://bytedpypi.byted.org/simple --trusted-host bytedpypi.byted.org
@@ -76,8 +79,7 @@ built_any=false
 
 # fa2
 if [ "$ENABLE_FA2" == "1" ]; then
-    export MAX_JOBS=${CUSTOM_FA2_MAX_JOBS:-$DEFAULT_MAX_JOBS}
-    export MAX_NVCC_THREADS=${CUSTOM_FA2_NVCC_THTREADS:=2}
+    export NVCC_THREADS=4
     python3 "$REPO_ROOT/setup.py" bdist_wheel
     mv "$REPO_ROOT/dist"/*.whl "$REPO_ROOT/output/"
     built_any=true
@@ -86,8 +88,7 @@ fi
 # fa3 (hopper / flash_attn_3)
 if [ "$ENABLE_FA3" == "1" ]; then
     export FLASH_ATTENTION_DISABLE_FP16="TRUE"
-    export MAX_JOBS=${CUSTOM_FA3_MAX_JOBS:-$DEFAULT_MAX_JOBS}
-    export MAX_NVCC_THREADS=${CUSTOM_FA3_NVCC_THTREADS:=8}
+    export NVCC_THREADS=8
     (cd "$REPO_ROOT/hopper" && python3 setup.py bdist_wheel)
     cp -f "$REPO_ROOT/hopper/dist"/*.whl "$REPO_ROOT/output/"
     built_any=true
