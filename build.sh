@@ -13,7 +13,7 @@ if [ "$ARCH" == "x86_64" ]; then
     MACHINE_TYPE="x86"
     export FLASH_ATTN_CUDA_ARCHS="80;90"
     export TORCH_CUDA_ARCH_LIST="8.0;9.0"
-    DEFAULT_MAX_JOBS=${CUSTOM_X86_MAX_JOBS:-48}
+    DEFAULT_MAX_JOBS=${CUSTOM_X86_MAX_JOBS:-64}
 elif [ "$ARCH" == "aarch64" ]; then
     MACHINE_TYPE="arm"
     export FLASH_ATTN_CUDA_ARCHS="100"
@@ -27,6 +27,11 @@ fi
 ENABLE_FA2=${CUSTOM_ENABLE_FA2:-1}
 ENABLE_FA3=${CUSTOM_ENABLE_FA3:-1}
 ENABLE_FA4=${CUSTOM_ENABLE_FA4:-1}
+
+if [ "$MACHINE_TYPE" == "arm" ]; then
+    echo "build.sh: ARM (Blackwell) architecture detected, FA3 (Hopper) is not supported. Disabling FA3."
+    ENABLE_FA3=0
+fi
 
 if [ "$ENABLE_FA2" == "0" ] && [ "$ENABLE_FA3" == "0" ] && [ "$ENABLE_FA4" == "0" ]; then
     echo "build.sh: all of CUSTOM_ENABLE_FA2, CUSTOM_ENABLE_FA3, CUSTOM_ENABLE_FA4 are set to 0. Nothing to build." >&2
@@ -88,7 +93,7 @@ fi
 # fa3 (hopper / flash_attn_3)
 if [ "$ENABLE_FA3" == "1" ]; then
     export FLASH_ATTENTION_DISABLE_FP16="TRUE"
-    export NVCC_THREADS=8
+    export NVCC_THREADS=16
     (cd "$REPO_ROOT/hopper" && python3 setup.py bdist_wheel)
     cp -f "$REPO_ROOT/hopper/dist"/*.whl "$REPO_ROOT/output/"
     built_any=true
