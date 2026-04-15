@@ -13,7 +13,7 @@ if [ "$ARCH" == "x86_64" ]; then
     MACHINE_TYPE="x86"
     export FLASH_ATTN_CUDA_ARCHS="80;90"
     export TORCH_CUDA_ARCH_LIST="8.0;9.0"
-    DEFAULT_MAX_JOBS=${CUSTOM_X86_MAX_JOBS:-48}
+    DEFAULT_MAX_JOBS=${CUSTOM_X86_MAX_JOBS:-56}
 elif [ "$ARCH" == "aarch64" ]; then
     MACHINE_TYPE="arm"
     export FLASH_ATTN_CUDA_ARCHS="100"
