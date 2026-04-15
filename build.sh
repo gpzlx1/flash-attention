@@ -65,7 +65,7 @@ pip3 install packaging ninja -i http://bytedpypi.byted.org/simple --trusted-host
 
 source "$REPO_ROOT"/setup_ccache.sh
 
-export MAX_JOBS=${CUSTOM_MAX_JOBS:-$DEFAULT_MAX_JOBS}
+export MAX_JOBS=$DEFAULT_MAX_JOBS
 echo "MAX_JOBS ${MAX_JOBS}"
 
 git -C "$REPO_ROOT" submodule update --init --recursive
