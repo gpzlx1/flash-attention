@@ -102,7 +102,13 @@ struct BlockMN {
             int m_idx = n_idx_min + seqlen_q - seqlen_k;
             int m_idx_right = !Is_local ? m_idx : m_idx - window_size_right;
             if (Is_causal && seqlen_info.chunk_size > 0) {
-                m_idx_right = (m_idx / seqlen_info.chunk_size) * seqlen_info.chunk_size;
+                // For chunk attention (chunk_mask[q, k] = ((q + kq_diff) // cs + 1) * cs > k),
+                // the smallest valid q for a given KV block is chunk_start(n_idx_min) - kq_diff,
+                // i.e. chunk_start of the KV index (not of n_idx_min - kq_diff). Computing
+                // chunk_start on `m_idx = n_idx_min - kq_diff` is only equivalent when kq_diff
+                // is a multiple of chunk_size; otherwise it can be off by one chunk and even
+                // *skip* valid m_blocks when kq_diff < 0. Use n_idx_min directly.
+                m_idx_right = (n_idx_min / seqlen_info.chunk_size) * seqlen_info.chunk_size + (seqlen_q - seqlen_k);
             }
             m_block_min = std::max(m_block_min, m_idx_right / kBlockM);
         }
