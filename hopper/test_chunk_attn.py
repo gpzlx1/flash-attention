@@ -178,6 +178,114 @@ def test_chunk_attn_per_batch_chunk_size(bsz, head_dim, max_seqlen):
 test_chunk_attn_per_batch_chunk_size(bsz=1, head_dim=64, max_seqlen=256)
 
 
+def chunk_attn_native_diff_seqlen(q, k, v, cu_seqlens_q, cu_seqlens_k, chunk_size_tensor):
+    dtype = q.dtype
+    head_dim = q.shape[-1]
+    num_q_head = q.shape[1]
+    num_kv_head = k.shape[1]
+    n_rep = num_q_head // num_kv_head
+    bsz = len(cu_seqlens_q) - 1
+    outputs = []
+    for b in range(bsz):
+        sq = (cu_seqlens_q[b + 1] - cu_seqlens_q[b]).item()
+        sk = (cu_seqlens_k[b + 1] - cu_seqlens_k[b]).item()
+        kq_diff = sk - sq
+        cs = chunk_size_tensor[b].item()
+
+        q_b = q[cu_seqlens_q[b]:cu_seqlens_q[b + 1]]
+        k_b = k[cu_seqlens_k[b]:cu_seqlens_k[b + 1]]
+        v_b = v[cu_seqlens_k[b]:cu_seqlens_k[b + 1]]
+
+        k_b = torch.repeat_interleave(k_b, n_rep, dim=1)
+        v_b = torch.repeat_interleave(v_b, n_rep, dim=1)
+
+        scale = head_dim ** (-0.5)
+        qk = torch.bmm(
+            q_b.permute(1, 0, 2),
+            k_b.permute(1, 2, 0),
+        ).float() * scale
+
+        q_range = torch.arange(sq, device=q.device).unsqueeze(1)
+        k_range = torch.arange(sk, device=q.device).unsqueeze(0)
+        chunk_mask = ((q_range + kq_diff) // cs + 1) * cs > k_range
+
+        qk.masked_fill_(~chunk_mask.unsqueeze(0), float("-inf"))
+        score = torch.softmax(qk, dim=-1).to(dtype)
+        out_b = torch.bmm(score, v_b.permute(1, 0, 2)).permute(1, 0, 2)
+        outputs.append(out_b)
+
+    return torch.cat(outputs, dim=0)
+
+
+@pytest.mark.parametrize("bsz", [1, 3])
+@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("chunk_size", [3, 8, 49, 64, 128])
+def test_chunk_attn_diff_seqlen(bsz, head_dim, chunk_size):
+    torch.cuda.empty_cache()
+    torch.manual_seed(42)
+    torch.cuda.manual_seed(42)
+
+    num_q_head = 8
+    num_kv_head = 2
+    dtype = torch.float16
+
+    torch.manual_seed(42 + bsz)
+    seqlens_q = torch.randint(16, 256, (bsz,)).tolist()
+    seqlens_k = [sq + torch.randint(1, 64, (1,)).item() for sq in seqlens_q]
+
+    cu_seqlens_q_list = [0]
+    cu_seqlens_k_list = [0]
+    for sq in seqlens_q:
+        cu_seqlens_q_list.append(cu_seqlens_q_list[-1] + sq)
+    for sk in seqlens_k:
+        cu_seqlens_k_list.append(cu_seqlens_k_list[-1] + sk)
+
+    cu_seqlens_q = torch.tensor(cu_seqlens_q_list, device="cuda", dtype=torch.int32)
+    cu_seqlens_k = torch.tensor(cu_seqlens_k_list, device="cuda", dtype=torch.int32)
+
+    total_q = sum(seqlens_q)
+    total_k = sum(seqlens_k)
+    max_seqlen_q = max(seqlens_q)
+    max_seqlen_k = max(seqlens_k)
+
+    chunk_size_tensor = torch.tensor([chunk_size] * bsz, device="cuda", dtype=torch.int32)
+
+    q = torch.randn(total_q, num_q_head, head_dim, device="cuda", dtype=dtype, requires_grad=True)
+    k = torch.randn(total_k, num_kv_head, head_dim, device="cuda", dtype=dtype, requires_grad=True)
+    v = torch.randn(total_k, num_kv_head, head_dim, device="cuda", dtype=dtype, requires_grad=True)
+
+    out_ref = chunk_attn_native_diff_seqlen(q, k, v, cu_seqlens_q, cu_seqlens_k, chunk_size_tensor)
+
+    q_fa = q.detach().clone().requires_grad_(True)
+    k_fa = k.detach().clone().requires_grad_(True)
+    v_fa = v.detach().clone().requires_grad_(True)
+
+    out_chunk = flash_chunk_attn_varlen_func(
+        q_fa, k_fa, v_fa,
+        chunk_size_tensor,
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_k=cu_seqlens_k,
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_k=max_seqlen_k,
+        causal=True,
+    )[0]
+
+    print(f"bsz={bsz}, head_dim={head_dim}, chunk_size={chunk_size}")
+    for b in range(bsz):
+        print(f"  batch {b}: seqlen_q={seqlens_q[b]}, seqlen_k={seqlens_k[b]}, kq_diff={seqlens_k[b] - seqlens_q[b]}")
+    torch.testing.assert_close(out_ref, out_chunk, atol=2e-3, rtol=2e-3)
+
+    grad = torch.randn_like(out_chunk)
+    out_ref.backward(grad)
+    out_chunk.backward(grad)
+
+    torch.testing.assert_close(q.grad, q_fa.grad, atol=3e-3, rtol=3e-3)
+    torch.testing.assert_close(k.grad, k_fa.grad, atol=3e-3, rtol=3e-3)
+    torch.testing.assert_close(v.grad, v_fa.grad, atol=3e-3, rtol=3e-3)
+
+test_chunk_attn_diff_seqlen(bsz=2, head_dim=64, chunk_size=4)
+
+
 @pytest.mark.parametrize("n_head", [32])
 @pytest.mark.parametrize("head_dim", [128])
 @pytest.mark.parametrize("chunk_size", [32])
