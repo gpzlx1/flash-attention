@@ -28,11 +28,6 @@ ENABLE_FA2=${CUSTOM_ENABLE_FA2:-1}
 ENABLE_FA3=${CUSTOM_ENABLE_FA3:-1}
 ENABLE_FA4=${CUSTOM_ENABLE_FA4:-1}
 
-if [ "$MACHINE_TYPE" == "arm" ]; then
-    echo "build.sh: ARM (Blackwell) architecture detected, FA3 (Hopper) is not supported. Disabling FA3."
-    ENABLE_FA3=0
-fi
-
 if [ "$ENABLE_FA2" == "0" ] && [ "$ENABLE_FA3" == "0" ] && [ "$ENABLE_FA4" == "0" ]; then
     echo "build.sh: all of CUSTOM_ENABLE_FA2, CUSTOM_ENABLE_FA3, CUSTOM_ENABLE_FA4 are set to 0. Nothing to build." >&2
     exit 1
