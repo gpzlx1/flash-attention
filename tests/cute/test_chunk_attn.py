@@ -494,6 +494,99 @@ def test_chunk_attn_deterministic_reproducibility(head_dim, chunk_size, max_seql
         assert torch.equal(dv_ref, dv_i), "dv not bit-identical under deterministic=True"
 
 
+@pytest.mark.skipif(
+    not SM100_OR_SM110,
+    reason="bwd deterministic only supported for sm100/sm110 for now",
+)
+@pytest.mark.parametrize("bsz", [1, 3])
+@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("chunk_size", [3, 8, 49, 64, 128])
+def test_chunk_attn_diff_seqlen_deterministic(bsz, head_dim, chunk_size):
+    """Chunk attention bwd with deterministic=True and kq_diff != 0.
+
+    Exercises the chunk + causal + deterministic path with seqlen_q != seqlen_k
+    and kq_diff % chunk_size != 0, plus a bitwise re-run stability check.
+    """
+    torch.cuda.empty_cache()
+    torch.manual_seed(42)
+    torch.cuda.manual_seed(42)
+
+    num_q_head = 8
+    num_kv_head = 2
+    dtype = torch.float16
+
+    torch.manual_seed(42 + bsz)
+    seqlens_q = torch.randint(16, 256, (bsz,)).tolist()
+    seqlens_k = [sq + torch.randint(1, 64, (1,)).item() for sq in seqlens_q]
+
+    cu_seqlens_q_list = [0]
+    cu_seqlens_k_list = [0]
+    for sq in seqlens_q:
+        cu_seqlens_q_list.append(cu_seqlens_q_list[-1] + sq)
+    for sk in seqlens_k:
+        cu_seqlens_k_list.append(cu_seqlens_k_list[-1] + sk)
+
+    cu_seqlens_q = torch.tensor(cu_seqlens_q_list, device="cuda", dtype=torch.int32)
+    cu_seqlens_k = torch.tensor(cu_seqlens_k_list, device="cuda", dtype=torch.int32)
+
+    total_q = sum(seqlens_q)
+    total_k = sum(seqlens_k)
+    max_seqlen_q = max(seqlens_q)
+    max_seqlen_k = max(seqlens_k)
+
+    chunk_size_tensor = torch.tensor([chunk_size] * bsz, device="cuda", dtype=torch.int32)
+
+    q = torch.randn(total_q, num_q_head, head_dim, device="cuda", dtype=dtype, requires_grad=True)
+    k = torch.randn(total_k, num_kv_head, head_dim, device="cuda", dtype=dtype, requires_grad=True)
+    v = torch.randn(total_k, num_kv_head, head_dim, device="cuda", dtype=dtype, requires_grad=True)
+
+    out_ref = chunk_attn_native_diff_seqlen(q, k, v, cu_seqlens_q, cu_seqlens_k, chunk_size_tensor)
+
+    q_fa = q.detach().clone().requires_grad_(True)
+    k_fa = k.detach().clone().requires_grad_(True)
+    v_fa = v.detach().clone().requires_grad_(True)
+
+    out_chunk = flash_chunk_attn_varlen_func(
+        q_fa, k_fa, v_fa,
+        chunk_size_tensor,
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_k=cu_seqlens_k,
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_k=max_seqlen_k,
+        causal=True,
+        deterministic=True,
+    )[0]
+    torch.testing.assert_close(out_ref, out_chunk, atol=2e-3, rtol=2e-3)
+
+    grad = torch.randn_like(out_chunk)
+    out_ref.backward(grad)
+    out_chunk.backward(grad)
+
+    torch.testing.assert_close(q.grad, q_fa.grad, atol=3e-3, rtol=3e-3)
+    torch.testing.assert_close(k.grad, k_fa.grad, atol=3e-3, rtol=3e-3)
+    torch.testing.assert_close(v.grad, v_fa.grad, atol=3e-3, rtol=3e-3)
+
+    # Bitwise re-run check: same inputs + grad -> identical outputs/gradients.
+    q_fa2 = q.detach().clone().requires_grad_(True)
+    k_fa2 = k.detach().clone().requires_grad_(True)
+    v_fa2 = v.detach().clone().requires_grad_(True)
+    out_chunk_2 = flash_chunk_attn_varlen_func(
+        q_fa2, k_fa2, v_fa2,
+        chunk_size_tensor,
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_k=cu_seqlens_k,
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_k=max_seqlen_k,
+        causal=True,
+        deterministic=True,
+    )[0]
+    assert torch.equal(out_chunk, out_chunk_2), "fwd output not bit-identical on re-run"
+    out_chunk_2.backward(grad)
+    assert torch.equal(q_fa.grad, q_fa2.grad), "dq not bit-identical under deterministic=True"
+    assert torch.equal(k_fa.grad, k_fa2.grad), "dk not bit-identical under deterministic=True"
+    assert torch.equal(v_fa.grad, v_fa2.grad), "dv not bit-identical under deterministic=True"
+
+
 if SM100_OR_SM110:
     # Smoke call (matches the pattern of the existing module-level invocations
     # above). Exercises the specific configuration where the `edca2ec` fix's

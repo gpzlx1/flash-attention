@@ -88,6 +88,14 @@ public:
         int* dq_semaphore;
         int const* cu_seqlens = nullptr;
         int const* seqused = nullptr;
+        // cu_seqlens_k / seqused_k are needed to correctly size the dq_semaphore
+        // initial value in varlen mode when seqlen_q != seqlen_k (e.g. prompt +
+        // cache). Using cu_seqlens (= cu_seqlens_q) here would make the initial
+        // semaphore count `ceil(seqlen_q / kBlockN)` instead of the actual
+        // n_block count `ceil(seqlen_k / kBlockN)` and can cause the
+        // deterministic bwd to hang.
+        int const* cu_seqlens_k = nullptr;
+        int const* seqused_k = nullptr;
     };
 
     // Kernel entry point API
@@ -112,6 +120,8 @@ public:
         int* dq_semaphore;
         int const* cu_seqlens = nullptr;
         int const* seqused = nullptr;
+        int const* cu_seqlens_k = nullptr;
+        int const* seqused_k = nullptr;
     };
 
     // Convert to underlying arguments. In this case, a simple copy for the aliased type.
@@ -138,7 +148,9 @@ public:
             args.num_blocks_n,
             args.dq_semaphore,
             args.cu_seqlens,
-            args.seqused
+            args.seqused,
+            args.cu_seqlens_k,
+            args.seqused_k
         };
     }
 
@@ -245,9 +257,20 @@ public:
         if (params.dq_semaphore != nullptr && thread_idx == 0) {
             int const num_batch = params.num_batch;
             int const num_head = get<2>(params.shape_O);
+            // total_blocks is the number of n_blocks (based on seqlen_k), not
+            // seqlen_q. Prefer seqused_k if provided, then cu_seqlens_k, and
+            // finally fall back to the non-varlen global num_blocks_n. This
+            // must match the scheduler's per-batch num_blocks to keep the
+            // deterministic bwd semaphore accounting consistent.
             int total_blocks;
-            if (is_varlen) {
-              total_blocks = cute::ceil_div(params.cu_seqlens[bidb + 1] - params.cu_seqlens[bidb], kBlockN);
+            if (params.seqused_k != nullptr) {
+                total_blocks = cute::ceil_div(params.seqused_k[bidb], kBlockN);
+            } else if (params.cu_seqlens_k != nullptr) {
+                total_blocks = cute::ceil_div(params.cu_seqlens_k[bidb + 1] - params.cu_seqlens_k[bidb], kBlockN);
+            } else if (is_varlen) {
+                // Fallback for older callers: assume seqlen_q == seqlen_k when
+                // only cu_seqlens_q was supplied.
+                total_blocks = cute::ceil_div(params.cu_seqlens[bidb + 1] - params.cu_seqlens[bidb], kBlockN);
             } else {
                 total_blocks = params.num_blocks_n;
             }

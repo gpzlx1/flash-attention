@@ -72,7 +72,9 @@ void run_flash_bwd(Flash_bwd_params &params, cudaStream_t stream) {
         num_blocks_n,
         params.dq_semaphore,
         params.cu_seqlens_q,
-        params.seqused_q
+        params.seqused_q,
+        params.cu_seqlens_k,
+        params.seqused_k
     };
     typename PreprocessKernel::Params preprocess_params = PreprocessKernel::to_underlying_arguments(preprocess_args);
     int num_m_block = cute::ceil_div(params.seqlen_q, kBlockM);
