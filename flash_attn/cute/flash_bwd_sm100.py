@@ -2558,11 +2558,23 @@ class FlashAttentionBackwardSm100:
                             if const_expr(
                                 self.is_causal or block_info.window_size_right is not None
                             ):
-                                n_idx_right = (
+                                n_idx = (
                                     (m_block + 1) * self.tile_m + seqlen.seqlen_k - seqlen.seqlen_q
                                 )
+                                n_idx_right = n_idx
                                 if const_expr(block_info.window_size_right is not None):
                                     n_idx_right += block_info.window_size_right
+                                # Match BlockInfo.get_n_block_min_max: under causal + chunked
+                                # attention, the actual n_block_max is bumped up to the chunk
+                                # boundary containing n_idx - 1. The iterate count for this
+                                # m_block therefore equals n_block_max_chunked, not the plain
+                                # causal bound. Without this, lock_value becomes negative and
+                                # the wait_eq below would hang.
+                                if const_expr(self.is_causal):
+                                    if seqlen.chunk_size > 0:
+                                        n_idx_right = (
+                                            (n_idx - 1) // seqlen.chunk_size + 1
+                                        ) * seqlen.chunk_size
                                 n_block_max_for_m_block = min(
                                     n_block_global_max,
                                     cute.ceil_div(n_idx_right, self.tile_n),

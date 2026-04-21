@@ -4,6 +4,9 @@ import torch
 from flash_attn.cute.interface import flash_attn_varlen_func, flash_chunk_attn_varlen_func
 from flash_attn.bert_padding import unpad_input
 
+COMPUTE_CAPABILITY = torch.cuda.get_device_capability()[0] if torch.cuda.is_available() else 0
+SM100_OR_SM110 = COMPUTE_CAPABILITY in (10, 11)
+
 
 def _repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
     """
@@ -329,3 +332,170 @@ def test_chunk_attn_perf(n_head, head_dim, chunk_size):
 
 
 test_chunk_attn_perf(n_head=32, head_dim=128, chunk_size=8)
+
+
+# ---------------------------------------------------------------------------
+# Deterministic backward tests (SM100/SM110 only)
+#
+# These exercise the chunk-attention + causal + deterministic path in the
+# SM100 CuTe bwd kernel. In that path, the initial semaphore value is
+# `lock_value = n_block_max_for_m_block - 1 - n_block`, where
+# `n_block_max_for_m_block` must be bumped up to the next chunk boundary
+# (mirroring the fwd `get_n_block_min_max` logic). Without that bump,
+# `lock_value` can become negative for m_blocks near the tail of a chunk and
+# `wait_eq` would hang.
+#
+# We run correctness (vs. native) and bit-exact reproducibility checks to
+# catch regressions in this path.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(
+    not SM100_OR_SM110,
+    reason="bwd deterministic only supported for sm100/sm110 for now",
+)
+@pytest.mark.parametrize("bsz", [1, 4])
+@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("chunk_size", [8, 40, 60, 128, 300])
+@pytest.mark.parametrize("max_seqlen", [41, 1024, 4096])
+def test_chunk_attn_deterministic(bsz, head_dim, chunk_size, max_seqlen):
+    """Correctness of chunk attention bwd with deterministic=True."""
+    torch.cuda.empty_cache()
+    torch.manual_seed(1234)
+    torch.cuda.manual_seed(1234)
+    lengths = torch.arange(max_seqlen).expand(bsz, -1)
+    batch_max_lens = torch.randint(8, max_seqlen, [bsz])
+    valid_mask = (lengths < batch_max_lens.unsqueeze(1)).cuda()
+    chunk_size_tensor = torch.tensor([chunk_size] * bsz, device="cuda", dtype=torch.int32)
+    num_q_head = 8
+    num_kv_head = 2
+    dtype = torch.float16
+
+    q = torch.randn(bsz, max_seqlen, num_q_head, head_dim, device="cuda", dtype=dtype, requires_grad=True)
+    k = torch.randn(bsz, max_seqlen, num_kv_head, head_dim, device="cuda", dtype=dtype, requires_grad=True)
+    v = torch.randn(bsz, max_seqlen, num_kv_head, head_dim, device="cuda", dtype=dtype, requires_grad=True)
+
+    out_base = chunk_attn_native(q, k, v, chunk_size, valid_mask)
+    out_base_rmpad = unpad_input(out_base, valid_mask)[0]
+
+    q_fa4 = q.detach().clone().requires_grad_(True)
+    k_fa4 = k.detach().clone().requires_grad_(True)
+    v_fa4 = v.detach().clone().requires_grad_(True)
+    q_rmpad, _, cu_seqlens, max_seqlen_rmpad = unpad_input(q_fa4, valid_mask)[:4]
+    k_rmpad = unpad_input(k_fa4, valid_mask)[0]
+    v_rmpad = unpad_input(v_fa4, valid_mask)[0]
+
+    out_chunk = flash_chunk_attn_varlen_func(
+        q_rmpad,
+        k_rmpad,
+        v_rmpad,
+        chunk_size_tensor,
+        cu_seqlens_q=cu_seqlens,
+        cu_seqlens_k=cu_seqlens,
+        max_seqlen_q=max_seqlen_rmpad,
+        max_seqlen_k=max_seqlen_rmpad,
+        causal=True,
+        deterministic=True,
+    )[0]
+    torch.testing.assert_close(out_base_rmpad, out_chunk, atol=2e-3, rtol=2e-3)
+
+    grad = torch.randn_like(out_base_rmpad)
+    out_base_rmpad.backward(grad)
+    out_chunk.backward(grad)
+
+    torch.testing.assert_close(q.grad, q_fa4.grad, atol=3e-3, rtol=3e-3)
+    torch.testing.assert_close(k.grad, k_fa4.grad, atol=3e-3, rtol=3e-3)
+    torch.testing.assert_close(v.grad, v_fa4.grad, atol=3e-3, rtol=3e-3)
+
+    # Re-run the kernel on the same inputs and grad; under deterministic=True
+    # the fwd output and dq/dk/dv must be bit-identical across runs.
+    q_fa4_2 = q.detach().clone().requires_grad_(True)
+    k_fa4_2 = k.detach().clone().requires_grad_(True)
+    v_fa4_2 = v.detach().clone().requires_grad_(True)
+    q_rmpad_2 = unpad_input(q_fa4_2, valid_mask)[0]
+    k_rmpad_2 = unpad_input(k_fa4_2, valid_mask)[0]
+    v_rmpad_2 = unpad_input(v_fa4_2, valid_mask)[0]
+    out_chunk_2 = flash_chunk_attn_varlen_func(
+        q_rmpad_2,
+        k_rmpad_2,
+        v_rmpad_2,
+        chunk_size_tensor,
+        cu_seqlens_q=cu_seqlens,
+        cu_seqlens_k=cu_seqlens,
+        max_seqlen_q=max_seqlen_rmpad,
+        max_seqlen_k=max_seqlen_rmpad,
+        causal=True,
+        deterministic=True,
+    )[0]
+    assert torch.equal(out_chunk, out_chunk_2), "fwd output not bit-identical on re-run"
+    out_chunk_2.backward(grad)
+    assert torch.equal(q_fa4.grad, q_fa4_2.grad), "dq not bit-identical under deterministic=True"
+    assert torch.equal(k_fa4.grad, k_fa4_2.grad), "dk not bit-identical under deterministic=True"
+    assert torch.equal(v_fa4.grad, v_fa4_2.grad), "dv not bit-identical under deterministic=True"
+
+
+@pytest.mark.skipif(
+    not SM100_OR_SM110,
+    reason="bwd deterministic only supported for sm100/sm110 for now",
+)
+@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("chunk_size", [8, 60, 128])
+@pytest.mark.parametrize("max_seqlen", [1024, 4096])
+def test_chunk_attn_deterministic_reproducibility(head_dim, chunk_size, max_seqlen):
+    """Repeated runs with deterministic=True must produce bit-identical gradients."""
+    torch.cuda.empty_cache()
+    torch.manual_seed(1234)
+    torch.cuda.manual_seed(1234)
+    bsz = 2
+    lengths = torch.arange(max_seqlen).expand(bsz, -1)
+    batch_max_lens = torch.randint(8, max_seqlen, [bsz])
+    valid_mask = (lengths < batch_max_lens.unsqueeze(1)).cuda()
+    chunk_size_tensor = torch.tensor([chunk_size] * bsz, device="cuda", dtype=torch.int32)
+    num_q_head = 8
+    num_kv_head = 2
+    dtype = torch.float16
+
+    q = torch.randn(bsz, max_seqlen, num_q_head, head_dim, device="cuda", dtype=dtype)
+    k = torch.randn(bsz, max_seqlen, num_kv_head, head_dim, device="cuda", dtype=dtype)
+    v = torch.randn(bsz, max_seqlen, num_kv_head, head_dim, device="cuda", dtype=dtype)
+
+    q_rmpad, _, cu_seqlens, max_seqlen_rmpad = unpad_input(q, valid_mask)[:4]
+    k_rmpad = unpad_input(k, valid_mask)[0]
+    v_rmpad = unpad_input(v, valid_mask)[0]
+
+    def run_once():
+        qr = q_rmpad.detach().clone().requires_grad_(True)
+        kr = k_rmpad.detach().clone().requires_grad_(True)
+        vr = v_rmpad.detach().clone().requires_grad_(True)
+        out = flash_chunk_attn_varlen_func(
+            qr, kr, vr, chunk_size_tensor,
+            cu_seqlens_q=cu_seqlens,
+            cu_seqlens_k=cu_seqlens,
+            max_seqlen_q=max_seqlen_rmpad,
+            max_seqlen_k=max_seqlen_rmpad,
+            causal=True,
+            deterministic=True,
+        )[0]
+        # Fixed grad so only kernel nondeterminism can perturb results.
+        grad = torch.ones_like(out)
+        out.backward(grad)
+        return out.detach(), qr.grad.detach(), kr.grad.detach(), vr.grad.detach()
+
+    # Warmup to rule out first-run init effects, then compare subsequent runs.
+    run_once()
+    out_ref, dq_ref, dk_ref, dv_ref = run_once()
+    for _ in range(3):
+        out_i, dq_i, dk_i, dv_i = run_once()
+        # fwd is expected bit-exact regardless of determinism
+        assert torch.equal(out_ref, out_i), "fwd output not bit-identical across runs"
+        # bwd under deterministic=True must be bit-identical
+        assert torch.equal(dq_ref, dq_i), "dq not bit-identical under deterministic=True"
+        assert torch.equal(dk_ref, dk_i), "dk not bit-identical under deterministic=True"
+        assert torch.equal(dv_ref, dv_i), "dv not bit-identical under deterministic=True"
+
+
+if SM100_OR_SM110:
+    # Smoke call (matches the pattern of the existing module-level invocations
+    # above). Exercises the specific configuration where the `edca2ec` fix's
+    # chunk-boundary bump for `n_block_max_for_m_block` is required.
+    test_chunk_attn_deterministic(bsz=2, head_dim=64, chunk_size=60, max_seqlen=256)
