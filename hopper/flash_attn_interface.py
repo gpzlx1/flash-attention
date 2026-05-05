@@ -175,6 +175,7 @@ def _flash_attn_forward_fake(
     num_splits: int = 1,
     pack_gqa: Optional[bool] = None,
     sm_margin: int = 0,
+    chunk_size: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Symbolic fake implementation of flash attention forward.
@@ -325,6 +326,7 @@ def _flash_attn_backward_fake(
     softcap: float = 0.0,
     deterministic: bool = False,
     sm_margin: int = 0,
+    chunk_size: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     if window_size is None:
         window_size = (-1, -1)
@@ -413,7 +415,7 @@ def setup_context(ctx, inputs, output):
     ctx.window_size = [inputs[-9], inputs[-8]]
     ctx.attention_chunk = inputs[-7]
     ctx.softcap = inputs[-6]
-    ctx.sm_margin = inputs[-1]
+    ctx.sm_margin = inputs[-2]
 
 
 def _backward(ctx, dout, *grads):
