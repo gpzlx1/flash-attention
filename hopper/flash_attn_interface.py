@@ -175,7 +175,6 @@ def _flash_attn_forward_fake(
     num_splits: int = 1,
     pack_gqa: Optional[bool] = None,
     sm_margin: int = 0,
-    chunk_size: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Symbolic fake implementation of flash attention forward.
@@ -326,7 +325,6 @@ def _flash_attn_backward_fake(
     softcap: float = 0.0,
     deterministic: bool = False,
     sm_margin: int = 0,
-    chunk_size: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     if window_size is None:
         window_size = (-1, -1)
@@ -409,17 +407,17 @@ def _flash_attn_backward_fake(
 def setup_context(ctx, inputs, output):
     q, k, v = inputs[:3]
     out, softmax_lse, _, _ = output
-    ctx.save_for_backward(q, k, v, out, softmax_lse, inputs[-1])
+    ctx.save_for_backward(q, k, v, out, softmax_lse)
     ctx.softmax_scale = inputs[-11]
     ctx.causal = inputs[-10]
     ctx.window_size = [inputs[-9], inputs[-8]]
     ctx.attention_chunk = inputs[-7]
     ctx.softcap = inputs[-6]
-    ctx.sm_margin = inputs[-2]
+    ctx.sm_margin = inputs[-1]
 
 
 def _backward(ctx, dout, *grads):
-    q, k, v, out, softmax_lse, chunk_size = ctx.saved_tensors
+    q, k, v, out, softmax_lse = ctx.saved_tensors
     dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
     _flash_attn_backward(
         dout,
@@ -440,7 +438,6 @@ def _backward(ctx, dout, *grads):
         ctx.softcap,
         False, # deterministic
         ctx.sm_margin,
-        chunk_size,
     )
     return dq, dk, dv, *((None,) * 21)
 
