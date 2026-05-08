@@ -1844,20 +1844,21 @@ class FlashAttentionBackwardSm90:
             if process_tile:
                 if const_expr(not self.use_block_sparsity):
                     semaphore_token = Int32(-1)
+                    semaphore_lock_value = Int32(-1)
                     if const_expr(self.deterministic):
                         if loop_count > 0:
                             if const_expr(self.spt):
                                 n_block_max_for_m_block = block_info.get_n_block_max_for_m_block(
                                     seqlen, m_block_min, n_block_global_max
                                 )
-                                first_lock_value = n_block_max_for_m_block - 1 - n_block
+                                semaphore_lock_value = n_block_max_for_m_block - 1 - n_block
                             else:
-                                first_lock_value = n_block
+                                semaphore_lock_value = n_block
                             semaphore_token = barrier.try_wait_eq(
                                 mdQ_semaphore_cur[(m_block_min, None)].iterator,
                                 warp_local_tidx,
                                 0,  # flag_offset
-                                first_lock_value,
+                                semaphore_lock_value,
                             )
                     for iter_idx in cutlass.range(loop_count, unroll=1):
                         m_block = m_block_min + iter_idx
@@ -1878,18 +1879,11 @@ class FlashAttentionBackwardSm90:
 
                         # Semaphore acquire: wait for prior n_blocks to finish writing this m_block
                         if const_expr(self.deterministic):
-                            if const_expr(self.spt):
-                                n_block_max_for_m_block = block_info.get_n_block_max_for_m_block(
-                                    seqlen, m_block_safe, n_block_global_max
-                                )
-                                lock_value = n_block_max_for_m_block - 1 - n_block
-                            else:
-                                lock_value = n_block
                             barrier.wait_eq(
                                 mdQ_semaphore_cur[(m_block_safe, None)].iterator,
                                 warp_local_tidx,
                                 0,  # flag_offset
-                                lock_value,
+                                semaphore_lock_value,
                                 semaphore_token,
                             )
 
@@ -1909,6 +1903,7 @@ class FlashAttentionBackwardSm90:
 
                         if const_expr(self.deterministic):
                             next_semaphore_token = Int32(-1)
+                            next_semaphore_lock_value = Int32(-1)
                             if iter_idx < loop_count - 1:
                                 m_block_next = m_block_safe + 1
                                 if const_expr(self.spt):
@@ -1917,14 +1912,14 @@ class FlashAttentionBackwardSm90:
                                             seqlen, m_block_next, n_block_global_max
                                         )
                                     )
-                                    next_lock_value = n_block_max_for_m_block_next - 1 - n_block
+                                    next_semaphore_lock_value = n_block_max_for_m_block_next - 1 - n_block
                                 else:
-                                    next_lock_value = n_block
+                                    next_semaphore_lock_value = n_block
                                 next_semaphore_token = barrier.try_wait_eq(
                                     mdQ_semaphore_cur[(m_block_next, None)].iterator,
                                     warp_local_tidx,
                                     0,  # flag_offset
-                                    next_lock_value,
+                                    next_semaphore_lock_value,
                                 )
                             # Release the previous m_block here, after its TMA reduce completed in
                             # the prior iteration. This mirrors FA3's one-iteration-delayed release
@@ -1938,6 +1933,7 @@ class FlashAttentionBackwardSm90:
                                 )
                             cute.arch.cp_async_bulk_wait_group(0, read=read_flag)
                             semaphore_token = next_semaphore_token
+                            semaphore_lock_value = next_semaphore_lock_value
                     if const_expr(self.deterministic):
                         if loop_count > 0:
                             barrier.arrive_inc(
