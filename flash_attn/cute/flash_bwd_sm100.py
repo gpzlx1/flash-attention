@@ -3686,26 +3686,25 @@ class FlashAttentionBackwardSm100:
                             )
                         cute.arch.cp_async_bulk_commit_group()
                         if const_expr(self.deterministic and stage == 0 and not self.use_block_sparsity):
-                            if iter_idx < loop_count - 1:
-                                m_block_next = m_block + 1
-                                next_semaphore_lock_value = self._dq_semaphore_lock_value(
-                                    iter_idx + 1,
-                                    curr_q_cnt,
-                                    curr_dq_write_order,
-                                    curr_dq_write_order_full,
-                                    blocksparse_tensors,
-                                    block_info,
-                                    seqlen,
-                                    m_block_next,
-                                    n_block_cta_group,
-                                    n_block_global_max,
-                                )
-                                next_semaphore_token = barrier.try_wait_eq(
-                                    mdQ_semaphore_cur[(m_block_next, None)].iterator,
-                                    tidx,
-                                    cta_rank_in_cluster,
-                                    next_semaphore_lock_value,
-                                )
+                            m_block_next = m_block + 1
+                            next_semaphore_lock_value = self._dq_semaphore_lock_value(
+                                iter_idx + 1,
+                                curr_q_cnt,
+                                curr_dq_write_order,
+                                curr_dq_write_order_full,
+                                blocksparse_tensors,
+                                block_info,
+                                seqlen,
+                                m_block_next,
+                                n_block_cta_group,
+                                n_block_global_max,
+                            )
+                            next_semaphore_token = barrier.try_wait_eq(
+                                mdQ_semaphore_cur[(m_block_next, None)].iterator,
+                                tidx,
+                                cta_rank_in_cluster,
+                                next_semaphore_lock_value,
+                            )
                         cute.arch.cp_async_bulk_wait_group(self.sdQaccum_stage - 1, read=read_flag)
                     elif is_tma_warp:
                         # Drain pending TMA stores so SMEM buffers are safe to reuse

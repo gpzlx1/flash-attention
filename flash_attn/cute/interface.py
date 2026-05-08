@@ -1537,7 +1537,7 @@ def _flash_attn_bwd(
     current_stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
 
     if deterministic:
-        dQ_semaphore = torch.zeros(batch_size, num_head, seqlen_q_rounded // m_block_size, cluster_size, dtype=torch.int32, device=device)
+        dQ_semaphore = torch.zeros(batch_size, num_head, seqlen_q_rounded // m_block_size + 1, cluster_size, dtype=torch.int32, device=device)
     else:
         dQ_semaphore = None
 
