@@ -5,7 +5,7 @@ from flash_attn.cute.interface import flash_attn_varlen_func, flash_chunk_attn_v
 from flash_attn.bert_padding import unpad_input
 
 COMPUTE_CAPABILITY = torch.cuda.get_device_capability()[0] if torch.cuda.is_available() else 0
-SM100_OR_SM110 = COMPUTE_CAPABILITY in (10, 11)
+SM90_OR_SM100_OR_SM110 = COMPUTE_CAPABILITY in (9, 10, 11)
 
 
 def _repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
@@ -307,12 +307,26 @@ def test_chunk_attn_perf(n_head, head_dim, chunk_size):
     tflops = 2 * 2 * scale * seqlens * seqlens * n_head * head_dim / 1e12
 
     for _ in range(warmup):
-        flash_attn_varlen_func(q, k, v, cu_seqlens, cu_seqlens, causal=causal)
+        flash_attn_varlen_func(
+            q,
+            k,
+            v,
+            cu_seqlens_q=cu_seqlens,
+            cu_seqlens_k=cu_seqlens,
+            causal=causal,
+        )
 
     torch.cuda.synchronize()
     start = time.time()
     for _ in range(repeat):
-        flash_attn_varlen_func(q, k, v, cu_seqlens, cu_seqlens, causal=causal)
+        flash_attn_varlen_func(
+            q,
+            k,
+            v,
+            cu_seqlens_q=cu_seqlens,
+            cu_seqlens_k=cu_seqlens,
+            causal=causal,
+        )
     torch.cuda.synchronize()
     t = (time.time() - start) / repeat
     print(f'flash_attn_varlen_func time: {t*1000:.4f} ms, TFLOPS: {tflops / t:.4f}')
@@ -335,10 +349,10 @@ test_chunk_attn_perf(n_head=32, head_dim=128, chunk_size=8)
 
 
 # ---------------------------------------------------------------------------
-# Deterministic backward tests (SM100/SM110 only)
+# Deterministic backward tests (SM90/SM100/SM110 only)
 #
 # These exercise the chunk-attention + causal + deterministic path in the
-# SM100 CuTe bwd kernel. In that path, the initial semaphore value is
+# CuTe bwd kernel. In that path, the initial semaphore value is
 # `lock_value = n_block_max_for_m_block - 1 - n_block`, where
 # `n_block_max_for_m_block` must be bumped up to the next chunk boundary
 # (mirroring the fwd `get_n_block_min_max` logic). Without that bump,
@@ -351,8 +365,8 @@ test_chunk_attn_perf(n_head=32, head_dim=128, chunk_size=8)
 
 
 @pytest.mark.skipif(
-    not SM100_OR_SM110,
-    reason="bwd deterministic only supported for sm100/sm110 for now",
+    not SM90_OR_SM100_OR_SM110,
+    reason="bwd deterministic only supported for sm90/sm100/sm110 for now",
 )
 @pytest.mark.parametrize("bsz", [1, 4])
 @pytest.mark.parametrize("head_dim", [64, 128])
@@ -435,8 +449,8 @@ def test_chunk_attn_deterministic(bsz, head_dim, chunk_size, max_seqlen):
 
 
 @pytest.mark.skipif(
-    not SM100_OR_SM110,
-    reason="bwd deterministic only supported for sm100/sm110 for now",
+    not SM90_OR_SM100_OR_SM110,
+    reason="bwd deterministic only supported for sm90/sm100/sm110 for now",
 )
 @pytest.mark.parametrize("head_dim", [64, 128])
 @pytest.mark.parametrize("chunk_size", [8, 60, 128])
@@ -495,8 +509,8 @@ def test_chunk_attn_deterministic_reproducibility(head_dim, chunk_size, max_seql
 
 
 @pytest.mark.skipif(
-    not SM100_OR_SM110,
-    reason="bwd deterministic only supported for sm100/sm110 for now",
+    not SM90_OR_SM100_OR_SM110,
+    reason="bwd deterministic only supported for sm90/sm100/sm110 for now",
 )
 @pytest.mark.parametrize("bsz", [1, 3])
 @pytest.mark.parametrize("head_dim", [64, 128])
@@ -587,7 +601,7 @@ def test_chunk_attn_diff_seqlen_deterministic(bsz, head_dim, chunk_size):
     assert torch.equal(v_fa.grad, v_fa2.grad), "dv not bit-identical under deterministic=True"
 
 
-if SM100_OR_SM110:
+if SM90_OR_SM100_OR_SM110:
     # Smoke call (matches the pattern of the existing module-level invocations
     # above). Exercises the specific configuration where the `edca2ec` fix's
     # chunk-boundary bump for `n_block_max_for_m_block` is required.
