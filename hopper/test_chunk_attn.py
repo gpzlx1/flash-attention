@@ -531,6 +531,7 @@ def test_chunk_attn_diff_seqlen_deterministic(bsz, head_dim, chunk_size):
 # test_chunk_attn_diff_seqlen_deterministic(bsz=2, head_dim=64, chunk_size=4)
 
 
+@pytest.mark.skip(reason="performance benchmark is skipped in pytest runs")
 def test_chunk_attn_perf(n_head, head_dim, chunk_size):
     torch.cuda.empty_cache()
     torch.manual_seed(1234)
@@ -617,5 +618,5 @@ def test_chunk_attn_perf(n_head, head_dim, chunk_size):
     benchmark_chunk_backward(deterministic=False)
     benchmark_chunk_backward(deterministic=True)
 
-
-test_chunk_attn_perf(n_head=32, head_dim=128, chunk_size=8)
+if __name__ == "__main__":
+    test_chunk_attn_perf(n_head=32, head_dim=128, chunk_size=8)

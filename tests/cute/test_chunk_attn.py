@@ -284,7 +284,7 @@ def test_chunk_attn_diff_seqlen(bsz, head_dim, chunk_size):
 
 test_chunk_attn_diff_seqlen(bsz=2, head_dim=64, chunk_size=4)
 
-
+@pytest.mark.skip(reason="performance benchmark is skipped in pytest runs")
 def test_chunk_attn_perf(n_head, head_dim, chunk_size):
     torch.cuda.empty_cache()
     torch.manual_seed(1234)
@@ -383,9 +383,6 @@ def test_chunk_attn_perf(n_head, head_dim, chunk_size):
     benchmark_chunk_backward(deterministic=False)
     if SM90_OR_SM100_OR_SM110:
         benchmark_chunk_backward(deterministic=True)
-
-
-test_chunk_attn_perf(n_head=32, head_dim=128, chunk_size=8)
 
 
 # ---------------------------------------------------------------------------
@@ -646,3 +643,7 @@ if SM90_OR_SM100_OR_SM110:
     # above). Exercises the specific configuration where the `edca2ec` fix's
     # chunk-boundary bump for `n_block_max_for_m_block` is required.
     test_chunk_attn_deterministic(bsz=2, head_dim=64, chunk_size=60, max_seqlen=256)
+
+
+if __name__ == "__main__":
+    test_chunk_attn_perf(n_head=32, head_dim=128, chunk_size=8)
