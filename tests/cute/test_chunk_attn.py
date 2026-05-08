@@ -285,9 +285,6 @@ def test_chunk_attn_diff_seqlen(bsz, head_dim, chunk_size):
 test_chunk_attn_diff_seqlen(bsz=2, head_dim=64, chunk_size=4)
 
 
-@pytest.mark.parametrize("n_head", [32])
-@pytest.mark.parametrize("head_dim", [128])
-@pytest.mark.parametrize("chunk_size", [32])
 def test_chunk_attn_perf(n_head, head_dim, chunk_size):
     torch.cuda.empty_cache()
     torch.manual_seed(1234)
@@ -343,6 +340,49 @@ def test_chunk_attn_perf(n_head, head_dim, chunk_size):
     torch.cuda.synchronize()
     t = (time.time() - start) / repeat
     print(f'flash_chunk_attn_varlen_func time: {t*1000:.4f} ms, TFLOPS: {tflops_chunk / t:.4f}')
+
+    bwd_warmup = max(1, warmup // 10)
+    bwd_repeat = max(1, repeat // 10)
+    tflops_chunk_bwd = 2.5 * tflops_chunk
+
+    def benchmark_chunk_backward(deterministic: bool):
+        q_bwd = q.detach().clone().requires_grad_(True)
+        k_bwd = k.detach().clone().requires_grad_(True)
+        v_bwd = v.detach().clone().requires_grad_(True)
+        out = flash_chunk_attn_varlen_func(
+            q_bwd,
+            k_bwd,
+            v_bwd,
+            chunk_size_tensor,
+            cu_seqlens,
+            cu_seqlens,
+            causal=True,
+            deterministic=deterministic,
+        )[0]
+        grad = torch.ones_like(out)
+
+        def backward_once():
+            q_bwd.grad = None
+            k_bwd.grad = None
+            v_bwd.grad = None
+            out.backward(grad, retain_graph=True)
+
+        for _ in range(bwd_warmup):
+            backward_once()
+        torch.cuda.synchronize()
+        start = time.time()
+        for _ in range(bwd_repeat):
+            backward_once()
+        torch.cuda.synchronize()
+        t_bwd = (time.time() - start) / bwd_repeat
+        print(
+            f'flash_chunk_attn_varlen_func bwd deterministic={deterministic} '
+            f'time: {t_bwd*1000:.4f} ms, TFLOPS: {tflops_chunk_bwd / t_bwd:.4f}'
+        )
+
+    benchmark_chunk_backward(deterministic=False)
+    if SM90_OR_SM100_OR_SM110:
+        benchmark_chunk_backward(deterministic=True)
 
 
 test_chunk_attn_perf(n_head=32, head_dim=128, chunk_size=8)
