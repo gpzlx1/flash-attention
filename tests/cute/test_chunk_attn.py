@@ -631,13 +631,5 @@ def test_chunk_attn_diff_seqlen_deterministic(bsz, head_dim, chunk_size):
     assert torch.equal(k_fa.grad, k_fa2.grad), "dk not bit-identical under deterministic=True"
     assert torch.equal(v_fa.grad, v_fa2.grad), "dv not bit-identical under deterministic=True"
 
-
-if SM90_OR_SM100_OR_SM110:
-    # Smoke call (matches the pattern of the existing module-level invocations
-    # above). Exercises the specific configuration where the `edca2ec` fix's
-    # chunk-boundary bump for `n_block_max_for_m_block` is required.
-    test_chunk_attn_deterministic(bsz=2, head_dim=64, chunk_size=60, max_seqlen=256)
-
-
 if __name__ == "__main__":
     test_chunk_attn_perf(n_head=32, head_dim=128, chunk_size=8)

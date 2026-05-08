@@ -3532,7 +3532,9 @@ class FlashAttentionBackwardSm100:
                 mdQ_semaphore_cur = mdQ_semaphore[None, None, head_idx, batch_idx]
 
             delay_semaphore_release = not self.tile_hdim == 192 and not self.use_block_sparsity
-            n_block_global_max = cute.ceil_div(seqlen.seqlen_k, self.tile_n)
+            n_block_global_max = cute.ceil_div(
+                seqlen.seqlen_k, self.tile_n * self.cluster_shape_mnk[0]
+            )
 
             curr_q_cnt = Int32(0)
             curr_q_idx = None
