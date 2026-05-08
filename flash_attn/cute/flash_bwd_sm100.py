@@ -2570,11 +2570,10 @@ class FlashAttentionBackwardSm100:
                                 # m_block therefore equals n_block_max_chunked, not the plain
                                 # causal bound. Without this, lock_value becomes negative and
                                 # the wait_eq below would hang.
-                                if const_expr(self.is_causal):
-                                    if seqlen.chunk_size > 0:
-                                        n_idx_right = (
-                                            (n_idx - 1) // seqlen.chunk_size + 1
-                                        ) * seqlen.chunk_size
+                                if const_expr(self.is_causal and seqlen.has_chunk_size):
+                                    n_idx_right = (
+                                        (n_idx - 1) // seqlen.chunk_size + 1
+                                    ) * seqlen.chunk_size
                                 n_block_max_for_m_block = min(
                                     n_block_global_max,
                                     cute.ceil_div(n_idx_right, self.tile_n),

@@ -127,6 +127,10 @@ class AttentionMask:
     def chunk_size(self) -> Int32:
         return self.seqlen_info.chunk_size
 
+    @property
+    def has_chunk_size(self) -> cutlass.Constexpr[bool]:
+        return self.seqlen_info.has_chunk_size
+
     @cute.jit
     def apply_mask(
         self,
@@ -262,7 +266,7 @@ class AttentionMask:
                                 mma_m_idx, r % threads_per_row, width=threads_per_row
                             )
                         col_limit_right = row_idx + causal_row_offset
-                        if self.chunk_size > 0:
+                        if const_expr(self.has_chunk_size):
                             kq_diff = self.seqlen_k - self.seqlen_q
                             base_offset = causal_row_offset - 1 - kq_diff
                             aligned_row = row_idx + kq_diff
@@ -326,7 +330,7 @@ class AttentionMask:
                     for c in cutlass.range(cute.size(tScS_mn.shape[1]), unroll_full=True):
                         col0 = t0ScS_mn[0, c][COL]
                         causal_limit = col0 - causal_row_offset
-                        if self.chunk_size > 0:
+                        if const_expr(self.has_chunk_size):
                             kq_diff = self.seqlen_k - self.seqlen_q
                             abs_kv = col0 + thr_col_offset + n_block * self.tile_n
                             chunk_start = (abs_kv // self.chunk_size) * self.chunk_size
@@ -461,7 +465,7 @@ class AttentionMask:
                 row_idx = row_idx // self.qhead_per_kvhead_packgqa
             if const_expr(mask_causal):
                 col_limit_right = row_idx + causal_row_offset
-                if self.chunk_size > 0:
+                if const_expr(self.has_chunk_size):
                     kq_diff = self.seqlen_k - self.seqlen_q
                     base_offset = causal_row_offset - 1 - kq_diff
                     aligned_row = row_idx + kq_diff
@@ -637,7 +641,7 @@ class AttentionMask:
                 # if tidx < 32:
                 #     cute.printf("tidx = {}, {} {}, {} {}", tidx, tScS_t2r[0][0], tScS_t2r[0][1], tScS_t2r[1][0], tScS_t2r[1][1])
                 row_limit_top = causal_offset
-                if self.chunk_size > 0:
+                if const_expr(self.has_chunk_size):
                     # Backward pass chunk attention: adjust row_limit_top based on chunk boundary.
                     # Semantics (matching chunk_attn_native_diff_seqlen):
                     #     allowed[q, k] = ((q + kq_diff) // cs + 1) * cs > k
