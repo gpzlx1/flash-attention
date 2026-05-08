@@ -1962,12 +1962,13 @@ class FlashAttentionBackwardSm90:
 
             # For local masking + deterministic (non-spt): signal remaining m_blocks
             # that this n_block won't visit, so they don't deadlock waiting.
+            # No real dQ data was written, so use relaxed (no membar) like FA3.
             if const_expr(
                 self.deterministic and not self.spt and block_info.window_size_left is not None
             ):
                 m_block_global_max = cute.ceil_div(seqlen.seqlen_q, self.tile_m)
                 for m_block in cutlass.range(m_block_max, m_block_global_max, unroll=1):
-                    barrier.arrive_inc(
+                    barrier.arrive_inc_relaxed(
                         mdQ_semaphore_cur[(m_block, None)].iterator,
                         warp_local_tidx,
                         0,  # flag_offset
