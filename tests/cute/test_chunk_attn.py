@@ -115,8 +115,6 @@ def test_chunk_attn(bsz, head_dim, chunk_size, max_seqlen):
     torch.testing.assert_close(k.grad, k_fa4.grad, atol=3e-3, rtol=3e-3)
     torch.testing.assert_close(v.grad, v_fa4.grad, atol=3e-3, rtol=3e-3)
 
-test_chunk_attn(bsz=2, head_dim=64, chunk_size=16, max_seqlen=128)
-
 @pytest.mark.parametrize("bsz", [1, 4, 7])
 @pytest.mark.parametrize("head_dim", [64, 128])
 @pytest.mark.parametrize("max_seqlen", [41, 1024, 8192])
@@ -173,8 +171,6 @@ def test_chunk_attn_per_batch_chunk_size(bsz, head_dim, max_seqlen):
     torch.testing.assert_close(q.grad, q_fa4.grad, atol=3e-3, rtol=3e-3)
     torch.testing.assert_close(k.grad, k_fa4.grad, atol=3e-3, rtol=3e-3)
     torch.testing.assert_close(v.grad, v_fa4.grad, atol=3e-3, rtol=3e-3)
-
-test_chunk_attn_per_batch_chunk_size(bsz=1, head_dim=64, max_seqlen=256)
 
 
 def chunk_attn_native_diff_seqlen(q, k, v, cu_seqlens_q, cu_seqlens_k, chunk_size_tensor):
@@ -281,8 +277,6 @@ def test_chunk_attn_diff_seqlen(bsz, head_dim, chunk_size):
     torch.testing.assert_close(q.grad, q_fa.grad, atol=3e-3, rtol=3e-3)
     torch.testing.assert_close(k.grad, k_fa.grad, atol=3e-3, rtol=3e-3)
     torch.testing.assert_close(v.grad, v_fa.grad, atol=3e-3, rtol=3e-3)
-
-test_chunk_attn_diff_seqlen(bsz=2, head_dim=64, chunk_size=4)
 
 @pytest.mark.skip(reason="performance benchmark is skipped in pytest runs")
 def test_chunk_attn_perf(n_head, head_dim, chunk_size):

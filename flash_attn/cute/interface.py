@@ -985,7 +985,7 @@ def _flash_attn_fwd(
             ]
             if arch // 10 in [10, 11]:
                 compile_args.insert(-2, descale_tensors_tensor)
-            if arch // 10 in [9, 10, 11] and not use_dedicated_hd256_kernel:
+            if arch // 10 in [9, 10, 11]:
                 compile_args.append(chunk_size_tensor)
             compile_args.append(current_stream)
             _flash_attn_fwd.compile_cache[compile_key] = cute.compile(*compile_args, options="--enable-tvm-ffi")
@@ -1055,7 +1055,7 @@ def _flash_attn_fwd(
                 else None,
                 aux_tensors,
             ])
-            if arch // 10 in [9, 10, 11] and not use_dedicated_hd256_kernel:
+            if arch // 10 in [9, 10, 11]:
                 call_args.append(chunk_size)
             _flash_attn_fwd.compile_cache[compile_key](*call_args)
     if is_split_kv:
@@ -1849,7 +1849,7 @@ def _flash_attn_bwd(
             cute_aux_tensors,
             sparse_tensors_compile,
         ]
-        if arch // 10 in [9, 10, 11] and not use_dedicated_hd256_kernel:
+        if arch // 10 in [9, 10, 11]:
             compile_args.append(chunk_size_tensor)
         compile_args.append(current_stream)
         _flash_attn_bwd.compile_cache[compile_key] = cute.compile(
@@ -1890,7 +1890,7 @@ def _flash_attn_bwd(
             if normalized_block_sparse_tensors is not None
             else None,
         ]
-        if arch // 10 in [9, 10, 11] and not use_dedicated_hd256_kernel:
+        if arch // 10 in [9, 10, 11]:
             call_args.append(chunk_size)
         _flash_attn_bwd.compile_cache[compile_key](*call_args)
     # Postprocess: convert dq_accum from float32 to dq in bf16/fp16
