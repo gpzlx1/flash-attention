@@ -2360,6 +2360,7 @@ def flash_chunk_attn_varlen_func(
     assert chunk_size is not None and chunk_size.device == q.device, "Chunk attention requires chunk_size on the same device as q"
     assert chunk_size.dtype == torch.int32, "chunk_size must be int32"
     assert cu_seqlens_q is not None, "Chunk attention requires cu_seqlens_q"
+    assert cu_seqlens_k is not None, "Chunk attention requires cu_seqlens_k"
     assert len(cu_seqlens_q) - 1 == len(chunk_size), "Chunk size must match number of sequences"
     assert causal, "Chunk attention only supports causal mode"
     
