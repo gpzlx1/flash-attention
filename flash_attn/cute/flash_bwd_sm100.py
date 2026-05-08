@@ -3674,6 +3674,8 @@ class FlashAttentionBackwardSm100:
                                     lock_value,
                                 )
                     self.reduce_sync_barrier.arrive_and_wait()
+                    next_semaphore_token = Int32(-1)
+                    next_semaphore_lock_value = Int32(-1)
                     # Copy from shared memory to global memory
                     if is_tma_warp and not m_block_oob_upper:
                         with cute.arch.elect_one():
@@ -3683,6 +3685,27 @@ class FlashAttentionBackwardSm100:
                                 self.tma_copy_bytes["dQ"] // 1,
                             )
                         cute.arch.cp_async_bulk_commit_group()
+                        if const_expr(self.deterministic and stage == 0 and not self.use_block_sparsity):
+                            if iter_idx < loop_count - 1:
+                                m_block_next = m_block + 1
+                                next_semaphore_lock_value = self._dq_semaphore_lock_value(
+                                    iter_idx + 1,
+                                    curr_q_cnt,
+                                    curr_dq_write_order,
+                                    curr_dq_write_order_full,
+                                    blocksparse_tensors,
+                                    block_info,
+                                    seqlen,
+                                    m_block_next,
+                                    n_block_cta_group,
+                                    n_block_global_max,
+                                )
+                                next_semaphore_token = barrier.try_wait_eq(
+                                    mdQ_semaphore_cur[(m_block_next, None)].iterator,
+                                    tidx,
+                                    cta_rank_in_cluster,
+                                    next_semaphore_lock_value,
+                                )
                         cute.arch.cp_async_bulk_wait_group(self.sdQaccum_stage - 1, read=read_flag)
                     elif is_tma_warp:
                         # Drain pending TMA stores so SMEM buffers are safe to reuse
@@ -3691,28 +3714,6 @@ class FlashAttentionBackwardSm100:
                     dQ_tma_store_producer_state.advance()
 
                     if const_expr(self.deterministic and stage == 0 and not self.use_block_sparsity):
-                        next_semaphore_token = Int32(-1)
-                        next_semaphore_lock_value = Int32(-1)
-                        if iter_idx < loop_count - 1:
-                            m_block_next = m_block + 1
-                            next_semaphore_lock_value = self._dq_semaphore_lock_value(
-                                iter_idx + 1,
-                                curr_q_cnt,
-                                curr_dq_write_order,
-                                curr_dq_write_order_full,
-                                blocksparse_tensors,
-                                block_info,
-                                seqlen,
-                                m_block_next,
-                                n_block_cta_group,
-                                n_block_global_max,
-                            )
-                            next_semaphore_token = barrier.try_wait_eq(
-                                mdQ_semaphore_cur[(m_block_next, None)].iterator,
-                                tidx,
-                                cta_rank_in_cluster,
-                                next_semaphore_lock_value,
-                            )
                         semaphore_token = next_semaphore_token
                         semaphore_lock_value = next_semaphore_lock_value
 
