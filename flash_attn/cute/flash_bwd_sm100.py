@@ -3576,6 +3576,29 @@ class FlashAttentionBackwardSm100:
                             batch_idx, head_idx, n_block, None
                         ]
 
+            semaphore_token = Int32(-1)
+            semaphore_lock_value = Int32(-1)
+            if const_expr(self.deterministic and not self.use_block_sparsity):
+                if loop_count > 0:
+                    semaphore_lock_value = self._dq_semaphore_lock_value(
+                        Int32(0),
+                        curr_q_cnt,
+                        curr_dq_write_order,
+                        curr_dq_write_order_full,
+                        blocksparse_tensors,
+                        block_info,
+                        seqlen,
+                        m_block_min,
+                        n_block_cta_group,
+                        n_block_global_max,
+                    )
+                    semaphore_token = barrier.try_wait_eq(
+                        mdQ_semaphore_cur[(m_block_min, None)].iterator,
+                        tidx,
+                        cta_rank_in_cluster,
+                        semaphore_lock_value,
+                    )
+
             # dQacc_reduce mainloop
             # Block sparsity: iterate over sparse m_block count and derive actual m_block
             # from Q_IDX/FULL_Q_IDX tensors. Dense: iterate m_block_min..m_block_max directly.
@@ -3623,24 +3646,33 @@ class FlashAttentionBackwardSm100:
                     # semaphore acquire
                     if const_expr(self.deterministic and stage == 0):
                         if not m_block_oob_upper:
-                            lock_value = self._dq_semaphore_lock_value(
-                                iter_idx,
-                                curr_q_cnt,
-                                curr_dq_write_order,
-                                curr_dq_write_order_full,
-                                blocksparse_tensors,
-                                block_info,
-                                seqlen,
-                                m_block,
-                                n_block_cta_group,
-                                n_block_global_max,
-                            )
-                            barrier.wait_eq(
-                                mdQ_semaphore_cur[(m_block, None)].iterator,
-                                tidx,
-                                cta_rank_in_cluster,
-                                lock_value,
-                            )
+                            if const_expr(not self.use_block_sparsity):
+                                barrier.wait_eq(
+                                    mdQ_semaphore_cur[(m_block, None)].iterator,
+                                    tidx,
+                                    cta_rank_in_cluster,
+                                    semaphore_lock_value,
+                                    semaphore_token,
+                                )
+                            else:
+                                lock_value = self._dq_semaphore_lock_value(
+                                    iter_idx,
+                                    curr_q_cnt,
+                                    curr_dq_write_order,
+                                    curr_dq_write_order_full,
+                                    blocksparse_tensors,
+                                    block_info,
+                                    seqlen,
+                                    m_block,
+                                    n_block_cta_group,
+                                    n_block_global_max,
+                                )
+                                barrier.wait_eq(
+                                    mdQ_semaphore_cur[(m_block, None)].iterator,
+                                    tidx,
+                                    cta_rank_in_cluster,
+                                    lock_value,
+                                )
                     self.reduce_sync_barrier.arrive_and_wait()
                     # Copy from shared memory to global memory
                     if is_tma_warp and not m_block_oob_upper:
@@ -3657,6 +3689,32 @@ class FlashAttentionBackwardSm100:
                         cute.arch.cp_async_bulk_wait_group(0, read=read_flag)
                     self.reduce_sync_barrier.arrive_and_wait()
                     dQ_tma_store_producer_state.advance()
+
+                    if const_expr(self.deterministic and stage == 0 and not self.use_block_sparsity):
+                        next_semaphore_token = Int32(-1)
+                        next_semaphore_lock_value = Int32(-1)
+                        if iter_idx < loop_count - 1:
+                            m_block_next = m_block + 1
+                            next_semaphore_lock_value = self._dq_semaphore_lock_value(
+                                iter_idx + 1,
+                                curr_q_cnt,
+                                curr_dq_write_order,
+                                curr_dq_write_order_full,
+                                blocksparse_tensors,
+                                block_info,
+                                seqlen,
+                                m_block_next,
+                                n_block_cta_group,
+                                n_block_global_max,
+                            )
+                            next_semaphore_token = barrier.try_wait_eq(
+                                mdQ_semaphore_cur[(m_block_next, None)].iterator,
+                                tidx,
+                                cta_rank_in_cluster,
+                                next_semaphore_lock_value,
+                            )
+                        semaphore_token = next_semaphore_token
+                        semaphore_lock_value = next_semaphore_lock_value
 
                     if const_expr(self.deterministic and stage == 0 and delay_semaphore_release):
                         if m_block > m_block_min:
