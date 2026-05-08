@@ -164,6 +164,7 @@ class TileSchedulerArguments(ParamsBase):
     is_split_kv: cutlass.Constexpr[bool] = False
     head_swizzle: cutlass.Constexpr[bool] = False
     use_cluster_idx: cutlass.Constexpr[bool] = False
+    simple_varlen_bwd: cutlass.Constexpr[bool] = False
 
 
 class SingleTileScheduler:
@@ -771,6 +772,7 @@ class SingleTileLPTBwdScheduler:
 class SingleTileVarlenScheduler:
     @dataclass
     class Params(ParamsBase):
+        num_block: Int32
         num_head: Int32
         num_batch: Int32
         total_q: Int32
@@ -785,6 +787,7 @@ class SingleTileVarlenScheduler:
         head_swizzle: cutlass.Constexpr[bool] = False
         cluster_shape_m: cutlass.Constexpr[int] = 1
         scheduling_mode: cutlass.Constexpr[SchedulingMode] = SchedulingMode.STATIC
+        simple_varlen_bwd: cutlass.Constexpr[bool] = False
 
         @staticmethod
         @cute.jit
@@ -817,6 +820,7 @@ class SingleTileVarlenScheduler:
                 "Varlen CLC currently requires cluster_shape_mn[0] == 1"
             )
             return SingleTileVarlenScheduler.Params(
+                num_block=args.num_block,
                 num_head=args.num_head,
                 num_batch=args.num_batch,
                 total_q=args.total_q,
@@ -831,6 +835,7 @@ class SingleTileVarlenScheduler:
                 head_swizzle=args.head_swizzle,
                 cluster_shape_m=args.cluster_shape_mn[0],
                 scheduling_mode=scheduling_mode,
+                simple_varlen_bwd=args.simple_varlen_bwd,
             )
 
     def __init__(
@@ -900,6 +905,8 @@ class SingleTileVarlenScheduler:
         loc=None,
         ip=None,
     ) -> Tuple[Int32, Int32, Int32]:
+        if const_expr(params.simple_varlen_bwd):
+            return (params.num_block * params.num_head * params.num_batch, params.num_splits, Int32(1))
         total_blocks_max = (
             params.total_q
             + params.num_batch * (params.cluster_shape_m * params.tile_shape_mn[0] - 1)
@@ -932,9 +939,34 @@ class SingleTileVarlenScheduler:
         )
 
     @cute.jit
+    def _get_num_blocks_for_batch(self, batch_idx: Int32) -> Int32:
+        params = self.params
+        seqlen = Int32(0)
+        if batch_idx < params.num_batch:
+            if cutlass.const_expr(params.mSeqUsedQ is not None):
+                seqlen = params.mSeqUsedQ[batch_idx]
+            else:
+                assert params.mCuSeqlensQ is not None
+                seqlen = params.mCuSeqlensQ[batch_idx + 1] - params.mCuSeqlensQ[batch_idx]
+        if cutlass.const_expr(params.qhead_per_kvhead_packgqa > 1):
+            seqlen *= params.qhead_per_kvhead_packgqa
+        return cute.ceil_div(cute.ceil_div(seqlen, params.tile_shape_mn[0]), params.cluster_shape_m)
+
+    @cute.jit
     def _varlen_coord_map(self) -> WorkTileInfo:
         """Map self._tile_idx to (block, head, batch) via warp-level prefix sums."""
         params = self.params
+        if const_expr(params.simple_varlen_bwd):
+            head_batch = self._tile_idx // params.num_block
+            block = self._tile_idx - head_batch * params.num_block
+            batch_idx = head_batch // params.num_head
+            head_idx = head_batch - batch_idx * params.num_head
+            num_blocks = self._get_num_blocks_for_batch(batch_idx)
+            is_valid = self._is_first_block and batch_idx < params.num_batch and block < num_blocks
+            if cutlass.const_expr(params.lpt):
+                block = num_blocks - 1 - block
+            split_idx = self._split_idx if const_expr(params.is_split_kv) else Int32(0)
+            return WorkTileInfo((Int32(block), Int32(head_idx), Int32(batch_idx), split_idx), is_valid)
         lane_idx = cute.arch.lane_idx()
         num_m_blocks = self._get_num_m_blocks(lane_idx, bidb_start=0)
         num_m_blocks_cumulative = utils.warp_prefix_sum(num_m_blocks, lane_idx)
