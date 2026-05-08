@@ -3766,7 +3766,7 @@ class FlashAttentionBackwardSm100:
             ):
                 m_block_global_max = cute.ceil_div(seqlen.seqlen_q, self.tile_m)
                 for m_block in cutlass.range(m_block_max, m_block_global_max, unroll=1):
-                    barrier.arrive_inc_relaxed(
+                    barrier.arrive_inc(
                         mdQ_semaphore_cur[(m_block, None)].iterator, tidx, cta_rank_in_cluster, 1
                     )
 
