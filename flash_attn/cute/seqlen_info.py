@@ -46,7 +46,8 @@ class SeqlenInfoQK:
     has_cu_seqlens_k: cutlass.Constexpr[bool]
     has_seqused_q: cutlass.Constexpr[bool]
     has_seqused_k: cutlass.Constexpr[bool]
-    chunk_size: cutlass.Int32
+    has_chunk_size: cutlass.Constexpr[bool] = False
+    chunk_size: cutlass.Int32 = Int32(-999999)
 
     @staticmethod
     def create(
@@ -63,11 +64,12 @@ class SeqlenInfoQK:
     ):
         offset_q = 0 if const_expr(mCuSeqlensQ is None) else mCuSeqlensQ[batch_idx]
         offset_k = 0 if const_expr(mCuSeqlensK is None) else mCuSeqlensK[batch_idx]
-        chunk_size = (
-            -1
-            if const_expr(mChunkSize is None)
-            else mChunkSize[batch_idx]
-        )
+        has_chunk_size = const_expr(mChunkSize is not None)
+        if const_expr(has_chunk_size):
+            assert mChunkSize is not None
+            chunk_size = mChunkSize[batch_idx]
+        else:
+            chunk_size = Int32(-999999)
 
         padded_offset_q = (
             0
@@ -110,6 +112,7 @@ class SeqlenInfoQK:
             has_cu_seqlens_k,
             has_seqused_q,
             has_seqused_k,
+            has_chunk_size,
             chunk_size,
         )
 
