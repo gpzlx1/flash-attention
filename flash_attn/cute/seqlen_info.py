@@ -76,7 +76,7 @@ class SeqlenInfoQK:
     has_seqused_q: cutlass.Constexpr[bool]
     has_seqused_k: cutlass.Constexpr[bool]
     has_chunk_size: cutlass.Constexpr[bool] = False
-    chunk_size: cutlass.Int32 = 0
+    chunk_size: cutlass.Int32 = Int32(-999999)
 
     @staticmethod
     def create(
