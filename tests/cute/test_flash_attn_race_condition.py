@@ -748,6 +748,7 @@ def test_flash_attn_varlen_output(
                 dq_unpad2, dk_unpad2, dv_unpad2 = _flash_attn_bwd(
                     q_unpad, k_unpad, v_unpad, out_unpad, g_unpad, lse,
                     causal=causal,
+                    softcap=softcap,
                     window_size_left=window_size[0],
                     window_size_right=window_size[1],
                     deterministic=True,

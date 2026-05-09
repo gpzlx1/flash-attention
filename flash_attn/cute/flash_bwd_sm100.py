@@ -85,6 +85,8 @@ class FlashAttentionBackwardSm100:
         self.use_2cta_instrs = bool(
             use_2cta_instrs
             and cluster_size == 2
+            and score_mod is None
+            and score_mod_bwd is None
             and mask_mod is None
         )
         self.cta_group_size = 2 if self.use_2cta_instrs else 1

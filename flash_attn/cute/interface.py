@@ -1335,6 +1335,9 @@ def _flash_attn_bwd(
         requested_disable_2cta = utils._get_disable_2cta_default()
         disable_2cta = (
             requested_disable_2cta
+            or softcap != 0.0
+            or score_mod is not None
+            or score_mod_bwd is not None
             or mask_mod is not None
             or block_sparse_tensors is not None
         )
