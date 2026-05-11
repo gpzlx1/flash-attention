@@ -467,6 +467,9 @@ class FlashAttentionBackwardSm100:
         # Block-sparse tensors (Q direction - for iterating m_blocks per n_block):
         blocksparse_tensors: Optional[BlockSparseTensors] = None,
         mChunkSize: Optional[cute.Tensor] = None,
+        mBiAttnEnd: Optional[cute.Tensor] = None,
+        mBiAttnBegin: Optional[cute.Tensor] = None,
+        mBiAttnKBlockFlags: Optional[cute.Tensor] = None,
         # Always keep stream as the last parameter (EnvStream: obtained implicitly via TVM FFI).
         stream: cuda.CUstream = None,
     ):
@@ -1003,6 +1006,9 @@ class FlashAttentionBackwardSm100:
             fastdiv_mods,
             blocksparse_tensors,
             mChunkSize,
+            mBiAttnEnd,
+            mBiAttnBegin,
+            mBiAttnKBlockFlags,
         ).launch(
             grid=grid_dim,
             block=[self.threads_per_cta, 1, 1],
@@ -1077,6 +1083,9 @@ class FlashAttentionBackwardSm100:
         fastdiv_mods=(None, None),
         blocksparse_tensors: Optional[BlockSparseTensors] = None,
         mChunkSize: Optional[cute.Tensor] = None,
+        mBiAttnEnd: Optional[cute.Tensor] = None,
+        mBiAttnBegin: Optional[cute.Tensor] = None,
+        mBiAttnKBlockFlags: Optional[cute.Tensor] = None,
     ):
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         bidx, _, _ = cute.arch.block_idx()
@@ -1414,6 +1423,8 @@ class FlashAttentionBackwardSm100:
             tile_m=self.tile_m,
             tile_n=self.tile_n * self.cluster_shape_mnk[0],
             mChunkSize=mChunkSize,
+            mBiAttnEnd=mBiAttnEnd,
+            mBiAttnBegin=mBiAttnBegin,
         )
         TileSchedulerCls = partial(self.tile_scheduler_cls.create, tile_sched_params)
 
@@ -1424,6 +1435,7 @@ class FlashAttentionBackwardSm100:
             swap_AB=True,
             window_size_left=window_size_left,
             window_size_right=window_size_right,
+            mBiAttnKBlockFlags=mBiAttnKBlockFlags,
         )
         #  EMPTY
         # (15)

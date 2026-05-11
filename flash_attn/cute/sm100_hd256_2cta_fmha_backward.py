@@ -207,6 +207,8 @@ class BlackwellFusedMultiHeadAttentionBackward:
         aux_tensors: tuple[cute.Tensor] | None = None,
         block_sparse_tensors: cute.Tensor | None = None,
         chunk_size: cute.Tensor | None = None,
+        bi_attn_ends: cute.Tensor | None = None,
+        bi_attn_begins: cute.Tensor | None = None,
         stream: cuda.CUstream = None,
     ):
         """Host function to launch CuTeDSL kernel."""
@@ -226,6 +228,9 @@ class BlackwellFusedMultiHeadAttentionBackward:
             "SM100 backward with head_dim=256 does not support aux_tensors"
         )
         assert chunk_size is None, "SM100 backward with head_dim=256 does not support chunk attention"
+        assert bi_attn_ends is None and bi_attn_begins is None, (
+            "SM100 backward with head_dim=256 does not support bi_attn_ends"
+        )
         assert dQ_accum is not None, (
             "SM100 backward with head_dim=256 expects dQ tensor at dQ_accum slot"
         )

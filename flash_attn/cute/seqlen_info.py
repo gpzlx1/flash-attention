@@ -65,6 +65,7 @@ class SeqlenInfo:
 
 @dataclass(frozen=True)
 class SeqlenInfoQK:
+    batch_idx: Int32
     offset_q: Int32
     offset_k: Int32
     padded_offset_q: Int32
@@ -77,6 +78,10 @@ class SeqlenInfoQK:
     has_seqused_k: cutlass.Constexpr[bool]
     has_chunk_size: cutlass.Constexpr[bool] = False
     chunk_size: cutlass.Int32 = Int32(-999999)
+    has_bi_attn_ends: cutlass.Constexpr[bool] = False
+    mBiAttnEnd: cutlass.Constexpr[cute.Tensor] = None
+    mBiAttnBegin: cutlass.Constexpr[cute.Tensor] = None
+    mBiAttnQBlockFlags: cutlass.Constexpr[cute.Tensor] = None
 
     @staticmethod
     def create(
@@ -90,6 +95,9 @@ class SeqlenInfoQK:
         tile_m: cutlass.Constexpr[Int32] = 128,
         tile_n: cutlass.Constexpr[Int32] = 128,
         mChunkSize: Optional[cute.Tensor] = None,
+        mBiAttnEnd: cutlass.Constexpr[cute.Tensor] = None,
+        mBiAttnBegin: cutlass.Constexpr[cute.Tensor] = None,
+        mBiAttnQBlockFlags: cutlass.Constexpr[cute.Tensor] = None,
     ):
         offset_q = 0 if const_expr(mCuSeqlensQ is None) else mCuSeqlensQ[batch_idx]
         offset_k = 0 if const_expr(mCuSeqlensK is None) else mCuSeqlensK[batch_idx]
@@ -99,6 +107,8 @@ class SeqlenInfoQK:
             chunk_size = mChunkSize[batch_idx]
         else:
             chunk_size = Int32(-999999)
+
+        has_bi_attn_ends = const_expr(mBiAttnEnd is not None or mBiAttnBegin is not None)
 
         padded_offset_q = (
             0
@@ -127,6 +137,7 @@ class SeqlenInfoQK:
                 else mCuSeqlensK[batch_idx + 1] - offset_k
             )
         return SeqlenInfoQK(
+            batch_idx,
             offset_q,
             offset_k,
             padded_offset_q,
@@ -139,6 +150,10 @@ class SeqlenInfoQK:
             has_seqused_k=mSeqUsedK is not None,
             has_chunk_size=has_chunk_size,
             chunk_size=chunk_size,
+            has_bi_attn_ends=has_bi_attn_ends,
+            mBiAttnEnd=mBiAttnEnd,
+            mBiAttnBegin=mBiAttnBegin,
+            mBiAttnQBlockFlags=mBiAttnQBlockFlags,
         )
 
     def offset_batch_Q(

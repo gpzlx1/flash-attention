@@ -375,6 +375,9 @@ class FlashAttentionForwardSm100:
         blocksparse_tensors: Optional[BlockSparseTensors] = None,
         aux_tensors: Optional[list] = None,
         mChunkSize: Optional[cute.Tensor] = None,
+        mBiAttnEnd: Optional[cute.Tensor] = None,
+        mBiAttnBegin: Optional[cute.Tensor] = None,
+        mBiAttnQBlockFlags: Optional[cute.Tensor] = None,
         # Always keep stream as the last parameter (EnvStream: obtained implicitly via TVM FFI).
         stream: cuda.CUstream = None,
     ):
@@ -762,6 +765,9 @@ class FlashAttentionForwardSm100:
             fastdiv_mods,
             head_divmod,
             mChunkSize,
+            mBiAttnEnd,
+            mBiAttnBegin,
+            mBiAttnQBlockFlags,
         ).launch(
             grid=grid_dim,
             block=[self.threads_per_cta, 1, 1],
@@ -810,6 +816,9 @@ class FlashAttentionForwardSm100:
         fastdiv_mods=(None, None),
         head_divmod=None,
         mChunkSize: Optional[cute.Tensor] = None,
+        mBiAttnEnd: Optional[cute.Tensor] = None,
+        mBiAttnBegin: Optional[cute.Tensor] = None,
+        mBiAttnQBlockFlags: Optional[cute.Tensor] = None,
     ):
         """The device kernel implementation of the Fused Multi-Head Attention.
 
@@ -1053,6 +1062,9 @@ class FlashAttentionForwardSm100:
             mSeqUsedQ=mSeqUsedQ,
             mSeqUsedK=mSeqUsedK,
             mChunkSize=mChunkSize,
+            mBiAttnEnd=mBiAttnEnd,
+            mBiAttnBegin=mBiAttnBegin,
+            mBiAttnQBlockFlags=mBiAttnQBlockFlags,
         )
         AttentionMaskCls = partial(
             AttentionMask,
