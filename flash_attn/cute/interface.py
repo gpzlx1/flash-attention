@@ -9,9 +9,6 @@ from typing import Optional, Tuple, Callable
 
 import torch
 
-
-import cuda.bindings.driver as cuda
-
 import cutlass
 import cutlass.cute as cute
 from cutlass import Int32, Float32
@@ -56,15 +53,11 @@ from flash_attn.cute.block_sparsity import (
     normalize_block_sparse_config,
     normalize_block_sparse_config_bwd,
 )
-
-def _parse_arch_str(arch_str):
-    """Parse arch string (e.g. 'sm_80', 'sm_90a', '80', '100') to int (e.g. 80, 90, 100)."""
-    import re
-    match = re.match(r"^(?:sm_?|SM_?)?(\d+)(\d)([af]?)$", arch_str)
-    if not match:
-        raise ValueError(f"Invalid arch format: {arch_str}")
-    major, minor, _ = match.groups()
-    return int(major) * 10 + int(minor)
+from flash_attn.cute.bi_attn_utils import (
+    _bi_attn_k_block_size_bwd,
+    _bi_attn_q_block_size_fwd,
+    _parse_arch_str,
+)
 
 
 @lru_cache(maxsize=None)
@@ -230,7 +223,6 @@ def _tile_size_bwd_sm90(head_dim, head_dim_v, causal, local, sparse_block_size_q
         )
 
 
-
 def maybe_contiguous(x):
     return x.contiguous() if x is not None and x.stride(-1) != 1 else x
 
@@ -317,6 +309,9 @@ def _flash_attn_fwd(
     lse: Optional[torch.Tensor] = None,
     aux_tensors: Optional[list[torch.Tensor]] = None,
     chunk_size: Optional[torch.Tensor] = None,
+    bi_attn_ends: Optional[torch.Tensor] = None,
+    bi_attn_begins: Optional[torch.Tensor] = None,
+    bi_attn_q_block_flags: Optional[torch.Tensor] = None,
     q_descale: Optional[torch.Tensor] = None,
     k_descale: Optional[torch.Tensor] = None,
     v_descale: Optional[torch.Tensor] = None,
@@ -415,6 +410,9 @@ def _flash_attn_fwd(
                 page_table,
                 learnable_sink,
                 chunk_size,
+                bi_attn_ends,
+                bi_attn_begins,
+                bi_attn_q_block_flags,
             )
         ), "inputs must be on CUDA device"
     arch = _get_device_arch() if _arch is None else _arch
@@ -646,6 +644,16 @@ def _flash_attn_fwd(
     else:
         aux_tensor_metadata = None
 
+    bi_attn_q_block_flags_kernel = bi_attn_q_block_flags
+    if not (
+        arch // 10 in [9, 10, 11]
+        and causal
+        and not local
+        and not pack_gqa
+        and bi_attn_ends is not None
+    ):
+        bi_attn_q_block_flags_kernel = None
+
     if qv is not None:
         assert arch // 10 in [10, 11], "only support Blackwell arch with qv"
         assert qv.shape[:-1] == q.shape[:-1]
@@ -718,6 +726,8 @@ def _flash_attn_fwd(
         use_2cta_instrs,
         q_subtile_factor,
         chunk_size is None,
+        bi_attn_ends is None,
+        bi_attn_q_block_flags_kernel is None,
         mma_pv_is_rs,
         intra_wg_overlap,
         use_clc_scheduler,
@@ -736,12 +746,28 @@ def _flash_attn_fwd(
             seqused_k_tensor,
             learnable_sink_tensor,
             chunk_size_tensor,
+            bi_attn_ends_tensor,
+            bi_attn_begins_tensor,
         ) = [
             to_cute_tensor(t, assumed_align=4, leading_dim=0)
             if t is not None
             else None
-            for t in (cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k, learnable_sink, chunk_size)
+            for t in (
+                cu_seqlens_q,
+                cu_seqlens_k,
+                seqused_q,
+                seqused_k,
+                learnable_sink,
+                chunk_size,
+                bi_attn_ends,
+                bi_attn_begins,
+            )
         ]
+        bi_attn_q_block_flags_tensor = (
+            to_cute_tensor(bi_attn_q_block_flags_kernel, assumed_align=4)
+            if bi_attn_q_block_flags_kernel is not None
+            else None
+        )
         page_table_tensor = (
             to_cute_tensor(page_table, assumed_align=4, leading_dim=1)
             if page_table is not None
@@ -987,6 +1013,10 @@ def _flash_attn_fwd(
                 compile_args.insert(-2, descale_tensors_tensor)
             if arch // 10 in [9, 10, 11]:
                 compile_args.append(chunk_size_tensor)
+                compile_args.append(bi_attn_ends_tensor)
+                compile_args.append(bi_attn_begins_tensor)
+            if arch // 10 in [9, 10, 11]:
+                compile_args.append(bi_attn_q_block_flags_tensor)
             compile_args.append(current_stream)
             _flash_attn_fwd.compile_cache[compile_key] = cute.compile(*compile_args, options="--enable-tvm-ffi")
 
@@ -1057,6 +1087,10 @@ def _flash_attn_fwd(
             ])
             if arch // 10 in [9, 10, 11]:
                 call_args.append(chunk_size)
+                call_args.append(bi_attn_ends)
+                call_args.append(bi_attn_begins)
+            if arch // 10 in [9, 10, 11]:
+                call_args.append(bi_attn_q_block_flags_kernel)
             _flash_attn_fwd.compile_cache[compile_key](*call_args)
     if is_split_kv:
         _flash_attn_fwd_combine(
@@ -1254,6 +1288,9 @@ def _flash_attn_bwd(
     aux_tensors: Optional[list[torch.Tensor]] = None,
     block_sparse_tensors: Optional[BlockSparseTensorsTorch] = None,
     chunk_size: Optional[torch.Tensor] = None,
+    bi_attn_ends: Optional[torch.Tensor] = None,
+    bi_attn_begins: Optional[torch.Tensor] = None,
+    bi_attn_k_block_flags: Optional[torch.Tensor] = None,
     dlse: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     arch = _get_device_arch()
@@ -1346,6 +1383,27 @@ def _flash_attn_bwd(
 
     use_dedicated_hd256_kernel = arch // 10 == 10 and head_dim == 256 and head_dim_v == 256
     use_2cta_instrs = use_2cta_instrs or use_dedicated_hd256_kernel
+
+    bi_attn_ends_kernel = bi_attn_ends
+    bi_attn_begins_kernel = bi_attn_begins
+    bi_attn_k_block_flags_kernel = bi_attn_k_block_flags
+    # In the transposed SdP mask, the score mask uses bi_attn_begins.
+    # Non-deterministic backward does not need bi_attn_ends for scheduling,
+    # so avoid passing it.
+    if (
+        arch // 10 in [9, 10, 11]
+        and bi_attn_ends is not None
+        and not deterministic
+        and (arch // 10 in [10, 11] or SdP_swapAB)
+    ):
+        bi_attn_ends_kernel = None
+    # Block flags are only consumed by transposed biattn mask fast paths.
+    if not (
+        arch // 10 in [9, 10, 11]
+        and (arch // 10 in [10, 11] or SdP_swapAB)
+        and bi_attn_begins_kernel is not None
+    ):
+        bi_attn_k_block_flags_kernel = None
 
     q, k, v, out, dout, lse, cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k = [
         maybe_contiguous(t)
@@ -1647,6 +1705,9 @@ def _flash_attn_bwd(
             use_block_sparsity,
             block_sparse_broadcast_pattern,
             chunk_size is None,
+            bi_attn_ends_kernel is None,
+            bi_attn_begins_kernel is None,
+            bi_attn_k_block_flags_kernel is None,
             get_broadcast_dims(q),
             get_broadcast_dims(k),
             get_broadcast_dims(v),
@@ -1684,6 +1745,9 @@ def _flash_attn_bwd(
             seqused_q is None,
             seqused_k is None,
             chunk_size is None,
+            bi_attn_ends_kernel is None,
+            bi_attn_begins_kernel is None,
+            bi_attn_k_block_flags_kernel is None,
             get_broadcast_dims(q),
             get_broadcast_dims(k),
             get_broadcast_dims(v),
@@ -1703,10 +1767,23 @@ def _flash_attn_bwd(
             dk_accum_tensor, dv_accum_tensor = [
                 to_cute_tensor(t) for t in (dk_accum, dv_accum)
             ]
-        cu_seqlens_q_tensor, cu_seqlens_k_tensor, seqused_q_tensor, seqused_k_tensor, chunk_size_tensor = [
+        cu_seqlens_q_tensor, cu_seqlens_k_tensor, seqused_q_tensor, seqused_k_tensor, chunk_size_tensor, bi_attn_ends_tensor, bi_attn_begins_tensor = [
             to_cute_tensor(t, assumed_align=4) if t is not None else None
-            for t in (cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k, chunk_size)
+            for t in (
+                cu_seqlens_q,
+                cu_seqlens_k,
+                seqused_q,
+                seqused_k,
+                chunk_size,
+                bi_attn_ends_kernel,
+                bi_attn_begins_kernel,
+            )
         ]
+        bi_attn_k_block_flags_tensor = (
+            to_cute_tensor(bi_attn_k_block_flags_kernel, assumed_align=4)
+            if bi_attn_k_block_flags_kernel is not None
+            else None
+        )
         dQ_semaphore_tensor, dK_semaphore_tensor, dV_semaphore_tensor = [
             utils.convert_from_dlpack_leading_static(t.detach(), leading_dim=3, alignment=4, stride_order=t.dim_order())
             if t is not None else None
@@ -1852,6 +1929,10 @@ def _flash_attn_bwd(
         ]
         if arch // 10 in [9, 10, 11]:
             compile_args.append(chunk_size_tensor)
+            compile_args.append(bi_attn_ends_tensor)
+            compile_args.append(bi_attn_begins_tensor)
+        if arch // 10 in [9, 10, 11]:
+            compile_args.append(bi_attn_k_block_flags_tensor)
         compile_args.append(current_stream)
         _flash_attn_bwd.compile_cache[compile_key] = cute.compile(
             *compile_args,
@@ -1893,6 +1974,10 @@ def _flash_attn_bwd(
         ]
         if arch // 10 in [9, 10, 11]:
             call_args.append(chunk_size)
+            call_args.append(bi_attn_ends_kernel)
+            call_args.append(bi_attn_begins_kernel)
+        if arch // 10 in [9, 10, 11]:
+            call_args.append(bi_attn_k_block_flags_kernel)
         _flash_attn_bwd.compile_cache[compile_key](*call_args)
     # Postprocess: convert dq_accum from float32 to dq in bf16/fp16
     # hd=256 2CTA backward has its own internal postprocess, skip here.
@@ -2057,6 +2142,10 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         aux_tensors: Optional[list] = None,
         return_lse: bool = False,
         chunk_size: Optional[torch.Tensor] = None,
+        bi_attn_ends: Optional[torch.Tensor] = None,
+        bi_attn_begins: Optional[torch.Tensor] = None,
+        bi_attn_k_block_flags: Optional[torch.Tensor] = None,
+        bi_attn_q_block_flags: Optional[torch.Tensor] = None,
     ):
         out, lse = _flash_attn_fwd(
             q,
@@ -2084,6 +2173,9 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             return_lse=return_lse,
             gather_kv_indices=gather_kv_indices,
             chunk_size=chunk_size,
+            bi_attn_ends=bi_attn_ends,
+            bi_attn_begins=bi_attn_begins,
+            bi_attn_q_block_flags=bi_attn_q_block_flags,
         )
         ctx.save_for_backward(
             q,
@@ -2096,6 +2188,9 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             seqused_q,
             seqused_k,
             chunk_size,
+            bi_attn_ends,
+            bi_attn_begins,
+            bi_attn_k_block_flags,
             *(aux_tensors or ()),
         )
         ctx.softmax_scale = softmax_scale
@@ -2124,6 +2219,9 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             seqused_q,
             seqused_k,
             chunk_size,
+            bi_attn_ends,
+            bi_attn_begins,
+            bi_attn_k_block_flags,
             *aux,
         ) = ctx.saved_tensors
         aux_tensors = aux if aux else None
@@ -2151,13 +2249,16 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             max_seqlen_k=ctx.max_seqlen_k,
             deterministic=ctx.deterministic,
             chunk_size=chunk_size,
+            bi_attn_ends=bi_attn_ends,
+            bi_attn_begins=bi_attn_begins,
+            bi_attn_k_block_flags=bi_attn_k_block_flags,
             score_mod=ctx.score_mod,
             score_mod_bwd=ctx.score_mod_bwd,
             aux_tensors=aux_tensors,
             dlse=dlse,
         )
 
-        return dq, dk, dv, *((None,) * 30)
+        return dq, dk, dv, *((None,) * 34)
 
 
 def flash_attn_func(
@@ -2274,6 +2375,10 @@ def flash_attn_varlen_func(
         aux_tensors,
         return_lse,
         None,  # chunk_size
+        None,  # bi_attn_ends
+        None,  # bi_attn_begins
+        None,  # bi_attn_k_block_flags
+        None,  # bi_attn_q_block_flags
     )
 
 
@@ -2356,6 +2461,7 @@ def flash_chunk_attn_varlen_func(
     deterministic: bool = False,
     score_mod: Optional[Callable] = None,
     aux_tensors: Optional[list] = None,
+    return_lse: bool = False,
 ):
     # chunk size must be <= block size
     assert chunk_size is not None and chunk_size.device == q.device, "Chunk attention requires chunk_size on the same device as q"
@@ -2394,8 +2500,155 @@ def flash_chunk_attn_varlen_func(
         score_mod,
         None,  # score_mod_bwd
         aux_tensors,
-        False,  # return_lse
+        return_lse,
         chunk_size,
+        None,  # bi_attn_ends
+        None,  # bi_attn_begins
+        None,  # bi_attn_k_block_flags
+        None,  # bi_attn_q_block_flags
+    )
+
+
+def flash_chunk_bidir_attn_varlen_func(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    bi_attn_ends: torch.Tensor,
+    bi_attn_begins: torch.Tensor,
+    cu_seqlens_q: Optional[torch.Tensor] = None,
+    cu_seqlens_k: Optional[torch.Tensor] = None,
+    max_seqlen_q: Optional[int] = None,
+    max_seqlen_k: Optional[int] = None,
+    seqused_q: Optional[torch.Tensor] = None,
+    seqused_k: Optional[torch.Tensor] = None,
+    softmax_scale: Optional[float] = None,
+    causal: bool = True,
+    num_splits: int = 1,
+    pack_gqa: Optional[bool] = None,
+    deterministic: bool = False,
+    bi_attn_k_block_flags: Optional[torch.Tensor] = None,
+    bi_attn_k_block_size: Optional[int] = None,
+    bi_attn_q_block_flags: Optional[torch.Tensor] = None,
+    bi_attn_q_block_size: Optional[int] = None,
+    return_lse: bool = False,
+):
+    """Causal attention with arbitrary bidirectional chunks.
+
+    Args:
+        q: (total_q, nheads, headdim)
+        k: (total_k, nheads_kv, headdim)
+        v: (total_k, nheads_kv, headdim_v)
+        bi_attn_ends: (total_k,) int32. Right boundary (exclusive) per position.
+        bi_attn_begins: (total_k,) int32. Left boundary (inclusive) per position.
+        bi_attn_k_block_flags: optional (batch, num_k_blocks) int32. 1 marks K blocks that
+            contain bidirectional tokens and need the general biattn mask in backward.
+        bi_attn_k_block_size: optional K block size used to build bi_attn_k_block_flags.
+        bi_attn_q_block_flags: optional (batch, num_q_blocks) int32. 1 marks Q blocks that
+            contain bidirectional rows and need the general biattn mask in forward.
+        bi_attn_q_block_size: optional Q block size used to build bi_attn_q_block_flags.
+        cu_seqlens_q/k: (batch+1,) int32 cumulative sequence lengths.
+
+    Use precompute_bi_attn_boundaries(cu_seqlens_q, cu_seqlens_k, ...) to build
+    block flags and matching block sizes when performance matters.
+    """
+    assert cu_seqlens_q is not None, "Requires cu_seqlens_q"
+    assert cu_seqlens_k is not None, "Requires cu_seqlens_k"
+    assert causal, "Only supports causal mode"
+    arch = _get_device_arch()
+    if arch // 10 not in [9, 10, 11]:
+        raise NotImplementedError("chunk bidirectional attention is only supported on SM90/SM100/SM110")
+    assert bi_attn_ends.dtype == torch.int32, "bi_attn_ends must be int32"
+    assert bi_attn_begins.dtype == torch.int32, "bi_attn_begins must be int32"
+    assert bi_attn_ends.device == q.device and bi_attn_begins.device == q.device, (
+        "bi_attn_ends and bi_attn_begins must be on the same device as q"
+    )
+    assert bi_attn_ends.shape == (k.shape[0],) and bi_attn_begins.shape == (k.shape[0],), (
+        "bi_attn_ends and bi_attn_begins must have shape (total_k,)"
+    )
+    assert bi_attn_ends.stride(0) == 1 and bi_attn_begins.stride(0) == 1, (
+        "bi_attn_ends and bi_attn_begins must be contiguous"
+    )
+    assert bi_attn_k_block_flags is not None or bi_attn_k_block_size is None, (
+        "bi_attn_k_block_size is only meaningful with bi_attn_k_block_flags"
+    )
+    assert bi_attn_q_block_flags is not None or bi_attn_q_block_size is None, (
+        "bi_attn_q_block_size is only meaningful with bi_attn_q_block_flags"
+    )
+    if bi_attn_k_block_flags is not None:
+        assert arch // 10 in [9, 10, 11], (
+            "bi_attn_k_block_flags are only used by SM90/SM100/SM110 backward"
+        )
+        assert bi_attn_k_block_flags.dtype == torch.int32, "bi_attn_k_block_flags must be int32"
+        assert bi_attn_k_block_flags.device == q.device, (
+            "bi_attn_k_block_flags must be on the same device as q"
+        )
+        assert bi_attn_k_block_flags.ndim == 2 and bi_attn_k_block_flags.shape[0] == cu_seqlens_k.shape[0] - 1, (
+            "bi_attn_k_block_flags must have shape (batch, num_k_blocks)"
+        )
+        assert bi_attn_k_block_flags.stride(-1) == 1, "bi_attn_k_block_flags must be contiguous"
+        expected_k_block_size = _bi_attn_k_block_size_bwd(
+            arch, q.shape[-1], v.shape[-1], causal
+        )
+        if bi_attn_k_block_size is not None:
+            assert bi_attn_k_block_size == expected_k_block_size, (
+                f"bi_attn_k_block_flags were built with k_block_size={bi_attn_k_block_size}, "
+                f"but the selected backward kernel uses k_block_size={expected_k_block_size}"
+            )
+        if max_seqlen_k is not None:
+            expected_num_blocks = (max_seqlen_k + expected_k_block_size - 1) // expected_k_block_size
+            assert bi_attn_k_block_flags.shape[1] == expected_num_blocks, (
+                f"bi_attn_k_block_flags shape {bi_attn_k_block_flags.shape} does not match "
+                f"max_seqlen_k={max_seqlen_k} and k_block_size={expected_k_block_size}"
+            )
+    if bi_attn_q_block_flags is not None:
+        assert arch // 10 in [9, 10, 11], (
+            "bi_attn_q_block_flags are only used by SM90/SM100/SM110 forward"
+        )
+        assert bi_attn_q_block_flags.dtype == torch.int32, "bi_attn_q_block_flags must be int32"
+        assert bi_attn_q_block_flags.device == q.device, (
+            "bi_attn_q_block_flags must be on the same device as q"
+        )
+        assert bi_attn_q_block_flags.ndim == 2 and bi_attn_q_block_flags.shape[0] == cu_seqlens_q.shape[0] - 1, (
+            "bi_attn_q_block_flags must have shape (batch, num_q_blocks)"
+        )
+        assert bi_attn_q_block_flags.stride(-1) == 1, "bi_attn_q_block_flags must be contiguous"
+        expected_q_block_size = _bi_attn_q_block_size_fwd(
+            arch, q.shape[-1], v.shape[-1], causal
+        )
+        if bi_attn_q_block_size is not None:
+            assert bi_attn_q_block_size == expected_q_block_size, (
+                f"bi_attn_q_block_flags were built with q_block_size={bi_attn_q_block_size}, "
+                f"but the selected forward kernel uses q_block_size={expected_q_block_size}"
+            )
+        if max_seqlen_q is not None:
+            expected_num_q_blocks = (max_seqlen_q + expected_q_block_size - 1) // expected_q_block_size
+            assert bi_attn_q_block_flags.shape[1] == expected_num_q_blocks, (
+                f"bi_attn_q_block_flags shape {bi_attn_q_block_flags.shape} does not match "
+                f"max_seqlen_q={max_seqlen_q} and q_block_size={expected_q_block_size}"
+            )
+
+    return FlashAttnVarlenFunc.apply(
+        q, k, v,
+        None,  # qv
+        cu_seqlens_q, cu_seqlens_k,
+        seqused_q, seqused_k,
+        max_seqlen_q, max_seqlen_k,
+        None,  # min_seqlen_k
+        None,  # gather_kv_indices
+        None,  # page_table
+        softmax_scale, causal,
+        (None, None),  # window_size
+        None,  # learnable_sink
+        0.0,   # softcap
+        num_splits, pack_gqa, deterministic,
+        None,  # score_mod
+        None,  # score_mod_bwd
+        None,  # aux_tensors
+        return_lse,
+        None,  # chunk_size
+        bi_attn_ends, bi_attn_begins,
+        bi_attn_k_block_flags,
+        bi_attn_q_block_flags,
     )
 
 

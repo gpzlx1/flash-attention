@@ -173,6 +173,9 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         blocksparse_tensors: Optional[BlockSparseTensors] = None,
         aux_tensors: Optional[list] = None,
         mChunkSize: Optional[cute.Tensor] = None,
+        mBiAttnEnd: Optional[cute.Tensor] = None,
+        mBiAttnBegin: Optional[cute.Tensor] = None,
+        mBiAttnQBlockFlags: Optional[cute.Tensor] = None,
         # Always keep stream as the last parameter (EnvStream: obtained implicitly via TVM FFI).
         stream: cuda.CUstream = None,
     ):
@@ -392,6 +395,9 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             aux_tensors,
             fastdiv_mods,
             mChunkSize,
+            mBiAttnEnd,
+            mBiAttnBegin,
+            mBiAttnQBlockFlags,
         ).launch(
             grid=grid_dim,
             block=[self.num_threads, 1, 1],
@@ -439,6 +445,9 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         aux_tensors=Optional[list[cute.Tensor]],
         fastdiv_mods=None,
         mChunkSize: Optional[cute.Tensor] = None,
+        mBiAttnEnd: Optional[cute.Tensor] = None,
+        mBiAttnBegin: Optional[cute.Tensor] = None,
+        mBiAttnQBlockFlags: Optional[cute.Tensor] = None,
     ):
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         # Prefetch tma descriptor
@@ -557,6 +566,9 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             mSeqUsedQ=mSeqUsedQ,
             mSeqUsedK=mSeqUsedK,
             mChunkSize=mChunkSize,
+            mBiAttnEnd=mBiAttnEnd,
+            mBiAttnBegin=mBiAttnBegin,
+            mBiAttnQBlockFlags=mBiAttnQBlockFlags,
             # Don't need to pass in tile_mn because we won't access offset_padded
         )
         AttentionMaskCls = partial(

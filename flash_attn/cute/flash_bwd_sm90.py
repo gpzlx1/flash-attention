@@ -358,6 +358,9 @@ class FlashAttentionBackwardSm90:
         aux_tensors: Optional[list] = None,
         blocksparse_tensors: Optional[BlockSparseTensors] = None,
         mChunkSize: Optional[cute.Tensor] = None,
+        mBiAttnEnd: Optional[cute.Tensor] = None,
+        mBiAttnBegin: Optional[cute.Tensor] = None,
+        mBiAttnKBlockFlags: Optional[cute.Tensor] = None,
         # Always keep stream as the last parameter (EnvStream: obtained implicitly via TVM FFI).
         stream: cuda.CUstream = None,
     ):
@@ -616,6 +619,9 @@ class FlashAttentionBackwardSm90:
             blocksparse_tensors,
             qhead_per_kvhead_divmod,
             mChunkSize,
+            mBiAttnEnd,
+            mBiAttnBegin,
+            mBiAttnKBlockFlags,
             mdQ_semaphore,
             mdK_semaphore,
             mdV_semaphore,
@@ -672,6 +678,9 @@ class FlashAttentionBackwardSm90:
         blocksparse_tensors: Optional[BlockSparseTensors] = None,
         qhead_per_kvhead_divmod: Optional[FastDivmodDivisor] = None,
         mChunkSize: Optional[cute.Tensor] = None,
+        mBiAttnEnd: Optional[cute.Tensor] = None,
+        mBiAttnBegin: Optional[cute.Tensor] = None,
+        mBiAttnKBlockFlags: Optional[cute.Tensor] = None,
         mdQ_semaphore: Optional[cute.Tensor] = None,
         mdK_semaphore: Optional[cute.Tensor] = None,
         mdV_semaphore: Optional[cute.Tensor] = None,
@@ -753,6 +762,8 @@ class FlashAttentionBackwardSm90:
             tile_m=self.tile_m,
             tile_n=self.tile_n,
             mChunkSize=mChunkSize,
+            mBiAttnEnd=mBiAttnEnd,
+            mBiAttnBegin=mBiAttnBegin,
         )
         AttentionMaskCls = partial(
             AttentionMask,
@@ -761,6 +772,7 @@ class FlashAttentionBackwardSm90:
             window_size_left=window_size_left,
             window_size_right=window_size_right,
             swap_AB=self.SdP_swapAB,
+            mBiAttnKBlockFlags=mBiAttnKBlockFlags,
         )
         TileSchedulerCls = partial(TileScheduler.create, tile_sched_params)
 

@@ -181,6 +181,8 @@ class BlackwellFusedMultiHeadAttentionForward:
         blocksparse_tensors: Optional[cute.Tensor] = None,
         aux_tensors: Optional[list] = None,
         mChunkSize: Optional[cute.Tensor] = None,
+        mBiAttnEnd: Optional[cute.Tensor] = None,
+        mBiAttnBegin: Optional[cute.Tensor] = None,
         stream: cuda.CUstream = None,
     ):
         # Keep parity with FlashAttentionForwardSm100.__call__ interface.
@@ -196,6 +198,9 @@ class BlackwellFusedMultiHeadAttentionForward:
         )
         assert aux_tensors is None, "SM100 forward with head_dim=256 does not support aux_tensors"
         assert mChunkSize is None, "SM100 forward with head_dim=256 does not support chunk attention"
+        assert mBiAttnEnd is None and mBiAttnBegin is None, (
+            "SM100 forward with head_dim=256 does not support bi_attn_ends"
+        )
         assert not self.is_local, (
             "SM100 forward with head_dim=256 does not support local attention yet"
         )

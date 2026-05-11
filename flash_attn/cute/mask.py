@@ -111,6 +111,7 @@ class AttentionMask:
     window_size_right: Optional[Int32] = None
     qhead_per_kvhead_packgqa: cutlass.Constexpr[int] = 1  # only pass in if we're doing PackGQA
     swap_AB: cutlass.Constexpr[bool] = False
+    mBiAttnKBlockFlags: cutlass.Constexpr[cute.Tensor] = None
 
     @property
     def seqlen_q(self) -> Int32:
@@ -123,6 +124,18 @@ class AttentionMask:
     @property
     def chunk_size(self) -> Int32:
         return self.seqlen_info.chunk_size
+
+    @property
+    def has_bi_attn_ends(self) -> cutlass.Constexpr[bool]:
+        return self.seqlen_info.has_bi_attn_ends
+
+    @property
+    def has_bi_attn_k_block_flags(self) -> cutlass.Constexpr[bool]:
+        return self.mBiAttnKBlockFlags is not None
+
+    @property
+    def has_bi_attn_q_block_flags(self) -> cutlass.Constexpr[bool]:
+        return self.seqlen_info.mBiAttnQBlockFlags is not None
 
     @property
     def has_chunk_size(self) -> cutlass.Constexpr[bool]:
@@ -263,7 +276,25 @@ class AttentionMask:
                                 mma_m_idx, r % threads_per_row, width=threads_per_row
                             )
                         col_limit_right = row_idx + causal_row_offset
-                        if const_expr(self.has_chunk_size):
+                        if const_expr(self.has_bi_attn_ends):
+                            has_bidir_q_block = True
+                            if const_expr(self.has_bi_attn_q_block_flags):
+                                has_bidir_q_block = (
+                                    self.seqlen_info.mBiAttnQBlockFlags[batch_idx, m_block] != 0
+                                )
+                            if has_bidir_q_block:
+                                kq_diff = self.seqlen_k - self.seqlen_q
+                                aligned_row = row_idx + kq_diff
+                                base_offset = causal_row_offset - 1 - kq_diff
+                                safe_aligned_row = min(max(aligned_row, 0), self.seqlen_k - 1)
+                                bi_end_val = (
+                                    self.seqlen_info.mBiAttnEnd[
+                                        self.seqlen_info.offset_k + safe_aligned_row
+                                    ]
+                                    - self.seqlen_info.offset_k
+                                )
+                                col_limit_right = bi_end_val + base_offset
+                        elif const_expr(self.has_chunk_size):
                             kq_diff = self.seqlen_k - self.seqlen_q
                             base_offset = causal_row_offset - 1 - kq_diff
                             aligned_row = row_idx + kq_diff
@@ -339,25 +370,84 @@ class AttentionMask:
                     seqlenk_col_limit - self.seqlen_q + m_block * self.tile_m + thr_row_offset
                 )
                 if const_expr(mask_causal):
-                    for c in cutlass.range(cute.size(tScS_mn.shape[1]), unroll_full=True):
-                        col0 = t0ScS_mn[0, c][COL]
-                        causal_limit = col0 - causal_row_offset
-                        if const_expr(self.has_chunk_size):
+                    nrow = const_expr(cute.size(tScS_mn.shape[0]))
+                    ncol = const_expr(cute.size(tScS_mn.shape[1]))
+                    q_tile_offset = m_block * self.tile_m + thr_row_offset
+                    if const_expr(self.has_bi_attn_ends):
+                        has_bidir_block = True
+                        if const_expr(self.has_bi_attn_k_block_flags):
+                            has_bidir_block = self.mBiAttnKBlockFlags[batch_idx, n_block] != 0
+                        if has_bidir_block:
                             kq_diff = self.seqlen_k - self.seqlen_q
-                            abs_kv = col0 + thr_col_offset + n_block * self.tile_n
+                            n_tile_offset = n_block * self.tile_n + thr_col_offset
+                            for c in cutlass.range_constexpr(ncol):
+                                col0 = t0ScS_mn[0, c][COL]
+                                abs_kv = col0 + n_tile_offset
+                                safe_abs_kv = min(max(abs_kv, 0), self.seqlen_k - 1)
+                                row_limit_top = (
+                                    self.seqlen_info.mBiAttnBegin[
+                                        self.seqlen_info.offset_k + safe_abs_kv
+                                    ]
+                                    - self.seqlen_info.offset_k
+                                    - kq_diff
+                                    - q_tile_offset
+                                )
+                                if const_expr(mask_seqlen):
+                                    row_limit_top = (
+                                        self.tile_m if col0 >= seqlenk_col_limit else row_limit_top
+                                    )
+                                for r in cutlass.range_constexpr(nrow):
+                                    acc_S_mn[r, c] = (
+                                        -Float32.inf
+                                        if t0ScS_mn[r, 0][ROW] < row_limit_top
+                                        else acc_S_mn[r, c]
+                                    )
+                        else:
+                            for c in cutlass.range_constexpr(ncol):
+                                col0 = t0ScS_mn[0, c][COL]
+                                row_limit_top = col0 - causal_row_offset
+                                if const_expr(mask_seqlen):
+                                    row_limit_top = (
+                                        self.tile_m if col0 >= seqlenk_col_limit else row_limit_top
+                                    )
+                                for r in cutlass.range_constexpr(nrow):
+                                    acc_S_mn[r, c] = (
+                                        -Float32.inf
+                                        if t0ScS_mn[r, 0][ROW] < row_limit_top
+                                        else acc_S_mn[r, c]
+                                    )
+                    elif const_expr(self.has_chunk_size):
+                        kq_diff = self.seqlen_k - self.seqlen_q
+                        n_tile_offset = n_block * self.tile_n + thr_col_offset
+                        for c in cutlass.range_constexpr(ncol):
+                            col0 = t0ScS_mn[0, c][COL]
+                            abs_kv = col0 + n_tile_offset
                             chunk_start = (abs_kv // self.chunk_size) * self.chunk_size
-                            causal_limit = chunk_start - kq_diff - m_block * self.tile_m - thr_row_offset
-                        row_limit_top = (
-                            self.tile_m
-                            if col0 >= seqlenk_col_limit and mask_seqlen
-                            else causal_limit
-                        )
-                        for r in cutlass.range(cute.size(tScS_mn.shape[0]), unroll_full=True):
-                            acc_S_mn[r, c] = (
-                                -Float32.inf
-                                if t0ScS_mn[r, 0][ROW] < row_limit_top
-                                else acc_S_mn[r, c]
-                            )
+                            row_limit_top = chunk_start - kq_diff - q_tile_offset
+                            if const_expr(mask_seqlen):
+                                row_limit_top = (
+                                    self.tile_m if col0 >= seqlenk_col_limit else row_limit_top
+                                )
+                            for r in cutlass.range_constexpr(nrow):
+                                acc_S_mn[r, c] = (
+                                    -Float32.inf
+                                    if t0ScS_mn[r, 0][ROW] < row_limit_top
+                                    else acc_S_mn[r, c]
+                                )
+                    else:
+                        for c in cutlass.range_constexpr(ncol):
+                            col0 = t0ScS_mn[0, c][COL]
+                            row_limit_top = col0 - causal_row_offset
+                            if const_expr(mask_seqlen):
+                                row_limit_top = (
+                                    self.tile_m if col0 >= seqlenk_col_limit else row_limit_top
+                                )
+                            for r in cutlass.range_constexpr(nrow):
+                                acc_S_mn[r, c] = (
+                                    -Float32.inf
+                                    if t0ScS_mn[r, 0][ROW] < row_limit_top
+                                    else acc_S_mn[r, c]
+                                )
                 else:
                     for c in cutlass.range(cute.size(tScS_mn.shape[1]), unroll_full=True):
                         col0 = t0ScS_mn[0, c][COL]
@@ -501,7 +591,19 @@ class AttentionMask:
                 row_idx = row_idx // self.qhead_per_kvhead_packgqa
             if const_expr(mask_causal):
                 col_limit_right = row_idx + causal_row_offset + 1
-                if const_expr(self.has_chunk_size):
+                if const_expr(self.has_bi_attn_ends):
+                    kq_diff = self.seqlen_k - self.seqlen_q
+                    aligned_row = row_idx + kq_diff
+                    base_offset = causal_row_offset - kq_diff
+                    safe_aligned_row = min(max(aligned_row, 0), self.seqlen_k - 1)
+                    bi_end_val = (
+                        self.seqlen_info.mBiAttnEnd[
+                            self.seqlen_info.offset_k + safe_aligned_row
+                        ]
+                        - self.seqlen_info.offset_k
+                    )
+                    col_limit_right = bi_end_val + base_offset
+                elif const_expr(self.has_chunk_size):
                     kq_diff = self.seqlen_k - self.seqlen_q
                     base_offset = causal_row_offset - kq_diff
                     aligned_row = row_idx + kq_diff
@@ -688,7 +790,19 @@ class AttentionMask:
                 # if tidx < 32:
                 #     cute.printf("tidx = {}, {} {}, {} {}", tidx, tScS_t2r[0][0], tScS_t2r[0][1], tScS_t2r[1][0], tScS_t2r[1][1])
                 row_limit_top = causal_offset
-                if const_expr(self.has_chunk_size):
+                if const_expr(self.has_bi_attn_ends):
+                    col_idx = tScS_t2r[0][COL] + n_block * self.tile_n
+                    if const_expr(self.qhead_per_kvhead_packgqa != 1):
+                        col_idx = col_idx // self.qhead_per_kvhead_packgqa
+                    safe_col_idx = min(max(col_idx, 0), self.seqlen_k - 1)
+                    bi_begin_val = (
+                        self.seqlen_info.mBiAttnBegin[
+                            self.seqlen_info.offset_k + safe_col_idx
+                        ]
+                        - self.seqlen_info.offset_k
+                    )
+                    row_limit_top = causal_offset + bi_begin_val - col_idx
+                elif const_expr(self.has_chunk_size):
                     # Backward pass chunk attention: adjust row_limit_top based on chunk boundary.
                     # Semantics (matching chunk_attn_native_diff_seqlen):
                     #     allowed[q, k] = ((q + kq_diff) // cs + 1) * cs > k
@@ -903,6 +1017,7 @@ class Sm100FusedMask:
         )
 
         seqlen_info = SeqlenInfoQK(
+            batch_idx=Int32(0),
             offset_q=Int32(0),
             offset_k=Int32(0),
             padded_offset_q=Int32(0),
@@ -945,6 +1060,7 @@ class Sm100FusedMask:
             window_size_right=window_size_right,
         )
         seqlen_info = SeqlenInfoQK(
+            batch_idx=Int32(0),
             offset_q=Int32(0),
             offset_k=Int32(0),
             padded_offset_q=Int32(0),
