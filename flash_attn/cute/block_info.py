@@ -6,7 +6,7 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import Int32, const_expr
 
-from flash_attn.cute.seqlen_info import SeqlenInfoQK
+from flash_attn.cute.seqlen_info import SeqlenInfoQK, SeqlenInfoQKNewK
 
 
 @dataclass(frozen=True)
@@ -21,12 +21,18 @@ class BlockInfo:
     qhead_per_kvhead_packgqa: cutlass.Constexpr[int] = 1
 
     @cute.jit
+    def _has_bidir_q_block(self, seqlen_info: SeqlenInfoQK, m_block: Int32):
+        if const_expr(seqlen_info.mBiAttnQBlockFlags is None):
+            return True
+        return seqlen_info.mBiAttnQBlockFlags[seqlen_info.batch_idx, m_block] != 0
+
+    @cute.jit
     def get_n_block_min_max(
         self,
         seqlen_info: SeqlenInfoQK,
         m_block: Int32,
-        split_idx: cutlass.Int32 = 0,
-        num_splits: cutlass.Int32 = 1,
+        split_idx: Int32 = 0,
+        num_splits: Int32 = 1,
     ) -> Tuple[Int32, Int32]:
         n_block_max = cute.ceil_div(seqlen_info.seqlen_k, self.tile_n)
         if const_expr(self.is_causal or (self.is_local and self.window_size_right is not None)):
@@ -35,7 +41,14 @@ class BlockInfo:
                 m_idx_max = cute.ceil_div(m_idx_max, self.qhead_per_kvhead_packgqa)
             n_idx = m_idx_max + seqlen_info.seqlen_k - seqlen_info.seqlen_q
             n_idx_right = n_idx if const_expr(self.is_causal) else n_idx + self.window_size_right
-            if const_expr(self.is_causal and seqlen_info.has_chunk_size):
+            if const_expr(self.is_causal and seqlen_info.has_bi_attn_ends):
+                last_row_kv = max(min(n_idx - 1, seqlen_info.seqlen_k - 1), 0)
+                if self._has_bidir_q_block(seqlen_info, m_block):
+                    n_idx_right = (
+                        seqlen_info.mBiAttnEnd[seqlen_info.offset_k + last_row_kv]
+                        - seqlen_info.offset_k
+                    )
+            elif const_expr(self.is_causal and seqlen_info.has_chunk_size):
                 n_idx_right = ((n_idx - 1) // seqlen_info.chunk_size + 1) * seqlen_info.chunk_size
             n_block_max = min(n_block_max, cute.ceil_div(n_idx_right, self.tile_n))
         n_block_min = 0
@@ -48,7 +61,7 @@ class BlockInfo:
             n_block_min = cutlass.max(n_idx_left // self.tile_n, 0)
         if cutlass.const_expr(self.is_split_kv):
             num_n_blocks_per_split = (
-                cutlass.Int32(0)
+                Int32(0)
                 if n_block_max <= n_block_min
                 else (n_block_max - n_block_min + num_splits - 1) // num_splits
             )
@@ -64,7 +77,12 @@ class BlockInfo:
             n_idx_min = n_block * self.tile_n
             m_idx = n_idx_min + seqlen_info.seqlen_q - seqlen_info.seqlen_k
             m_idx_right = m_idx if const_expr(self.is_causal) else m_idx - self.window_size_right
-            if const_expr(self.is_causal and seqlen_info.has_chunk_size):
+            if const_expr(self.is_causal and seqlen_info.has_bi_attn_ends):
+                m_idx_right = (
+                    seqlen_info.mBiAttnBegin[seqlen_info.offset_k + n_idx_min] - seqlen_info.offset_k
+                    + seqlen_info.seqlen_q - seqlen_info.seqlen_k
+                )
+            elif const_expr(self.is_causal and seqlen_info.has_chunk_size):
                 # Chunk attention semantics (chunk_mask[q, k] = ((q + kq_diff) // cs + 1) * cs > k).
                 # The smallest valid q for a given KV block is chunk_start(n_idx_min) - kq_diff,
                 # i.e. chunk_start of the KV index itself (not of n_idx_min - kq_diff). Computing
@@ -84,6 +102,37 @@ class BlockInfo:
         return m_block_min, m_block_max
 
     @cute.jit
+    def get_n_block_k_new_min_max(
+        self,
+        seqlen_info: SeqlenInfoQKNewK,
+        m_block: Int32,
+        split_idx: Int32 = 0,
+        num_splits: Int32 = 1,
+    ) -> Tuple[Int32, Int32]:
+        """Get the block range for new K tokens (append KV).
+
+        First computes the full n_block range via get_n_block_min_max, then maps
+        those blocks into the new-K index space by subtracting seqlen_k_og.
+        """
+        n_block_min, n_block_max = self.get_n_block_min_max(
+            seqlen_info,
+            m_block,
+            split_idx,
+            num_splits,
+        )
+        idx_k_new_min = cutlass.max(n_block_min * self.tile_n - seqlen_info.seqlen_k_og, 0)
+        idx_k_new_max = cutlass.min(
+            n_block_max * self.tile_n - seqlen_info.seqlen_k_og, seqlen_info.seqlen_k_new
+        )
+        n_block_new_min = idx_k_new_min // self.tile_n
+        n_block_new_max = (
+            cute.ceil_div(idx_k_new_max, self.tile_n)
+            if idx_k_new_max > idx_k_new_min
+            else n_block_new_min
+        )
+        return n_block_new_min, n_block_new_max
+
+    @cute.jit
     def get_n_block_min_causal_local_mask(
         self,
         seqlen_info: SeqlenInfoQK,
@@ -100,6 +149,14 @@ class BlockInfo:
             if const_expr(not self.is_local or self.window_size_right is None)
             else n_idx + self.window_size_right
         )
+        if const_expr(seqlen_info.has_bi_attn_ends):
+            first_row_kv = max(min(n_idx, seqlen_info.seqlen_k - 1), 0)
+            if self._has_bidir_q_block(seqlen_info, m_block):
+                bi_end = (
+                    seqlen_info.mBiAttnEnd[seqlen_info.offset_k + first_row_kv]
+                    - seqlen_info.offset_k
+                )
+                n_idx_right = max(n_idx_right, bi_end)
         return cutlass.max(n_block_min, n_idx_right // self.tile_n)
 
     @cute.jit
@@ -119,3 +176,31 @@ class BlockInfo:
             n_idx = m_idx_max + seqlen_info.seqlen_k - seqlen_info.seqlen_q
             n_idx_left = n_idx - self.window_size_left
             return cutlass.max(n_block_min, cute.ceil_div(n_idx_left, self.tile_n))
+
+    @cute.jit
+    def get_n_block_max_for_m_block(
+        self,
+        seqlen_info: SeqlenInfoQK,
+        m_block: Int32,
+        n_block_global_max: Int32,
+    ) -> Int32:
+        if const_expr(self.is_causal or self.window_size_right is not None):
+            m_idx_max = (m_block + 1) * self.tile_m
+            if const_expr(self.qhead_per_kvhead_packgqa > 1):
+                m_idx_max = cute.ceil_div(m_idx_max, self.qhead_per_kvhead_packgqa)
+            n_idx_right = m_idx_max + seqlen_info.seqlen_k - seqlen_info.seqlen_q
+            if const_expr(self.window_size_right is not None):
+                n_idx_right += self.window_size_right
+            if const_expr(self.is_causal and seqlen_info.has_bi_attn_ends):
+                last_row_kv = max(min(n_idx_right - 1, seqlen_info.seqlen_k - 1), 0)
+                if self._has_bidir_q_block(seqlen_info, m_block):
+                    n_idx_right = (
+                        seqlen_info.mBiAttnEnd[seqlen_info.offset_k + last_row_kv]
+                        - seqlen_info.offset_k
+                    )
+            elif const_expr(self.is_causal and seqlen_info.has_chunk_size):
+                n_idx_right = (
+                    (n_idx_right - 1) // seqlen_info.chunk_size + 1
+                ) * seqlen_info.chunk_size
+            return min(n_block_global_max, cute.ceil_div(n_idx_right, self.tile_n))
+        return n_block_global_max
