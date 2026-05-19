@@ -587,21 +587,6 @@ def _flash_attn_fwd(
         lse_partial = torch.empty(num_splits, *lse_shape, dtype=torch.float32, device=device)
 
     # Original length-dependent 2CTA forward gate:
-    # use_2cta_instrs = (
-    #     arch // 10 in [10, 11]
-    #     and not requested_disable_2cta
-    #     and not causal
-    #     and not local
-    #     and not is_split_kv
-    #     and cu_seqlens_q is None
-    #     and seqused_q is None
-    #     and not use_block_sparsity
-    #     and page_size in [None, 128]
-    #     and int(math.ceil(head_dim / 16) * 16) in [128, 192]
-    #     and int(math.ceil(head_dim_v / 16) * 16) == 128
-    #     and seqlen_q_packgqa > 2 * tile_m
-    #     and (tile_m % qhead_per_kvhead == 0 or not pack_gqa)
-    # )
     original_use_2cta_instrs = (
         arch // 10 in [10, 11]
         and not requested_disable_2cta
