@@ -79,6 +79,10 @@ def _get_device_arch():
     return major * 10 + int(minor)
 
 
+def _log_compile(kernel_name: str, compile_key: tuple, kernel: object | None = None) -> None:
+    kernel_desc = kernel_name if kernel is None else f"{kernel_name} ({type(kernel).__name__})"
+    print(f"Compiling {kernel_desc}; compile_key={compile_key!r}")
+
 def _validate_head_dims(head_dim: int, head_dim_v: int, compute_capability: int, alignment: int) -> None:
     """Validate head dimension constraints based on compute capability."""
     is_deepseek_shape = head_dim == 192 and head_dim_v == 128
@@ -968,6 +972,7 @@ def _flash_attn_fwd(
                 f"Unsupported compute capability: {arch}. Supported: 8.x, 9.x, 10.x, 11.x, 12.x"
             )
         # TODO: check @can_implement
+        _log_compile("fwd", compile_key, fa_fwd)
         if qv is not None:
             _flash_attn_fwd.compile_cache[compile_key] = cute.compile(
                 fa_fwd,
@@ -1188,6 +1193,7 @@ def _bwd_preprocess(
         use_padded_offsets,
     )
     if compile_key not in _bwd_preprocess.compile_cache:
+        _log_compile("bwd_preprocess", compile_key)
         _bwd_preprocess.compile_cache[compile_key] = _compile_bwd_preprocess(*compile_key)
     if not is_fake_mode():
         _bwd_preprocess.compile_cache[compile_key](
@@ -1237,6 +1243,7 @@ def _bwd_postprocess_convert(
         use_2cta_instrs, cluster_size, arch,
     )
     if compile_key not in _bwd_postprocess_convert.compile_cache:
+        _log_compile("bwd_postprocess", compile_key)
         _bwd_postprocess_convert.compile_cache[compile_key] = _compile_bwd_postprocess(*compile_key)
     if not is_fake_mode():
         _bwd_postprocess_convert.compile_cache[compile_key](
@@ -1934,6 +1941,7 @@ def _flash_attn_bwd(
         if arch // 10 in [9, 10, 11]:
             compile_args.append(bi_attn_k_block_flags_tensor)
         compile_args.append(current_stream)
+        _log_compile("bwd", compile_key, fa_bwd_obj)
         _flash_attn_bwd.compile_cache[compile_key] = cute.compile(
             *compile_args,
             options="--enable-tvm-ffi",
@@ -2732,6 +2740,7 @@ def _flash_attn_fwd_combine(
         varlen_batch_idx is not None,
     )
     if compile_key not in _flash_attn_fwd_combine.compile_cache:
+        _log_compile("fwd_combine", compile_key)
         _flash_attn_fwd_combine.compile_cache[compile_key] = _compile_fwd_combine(
             *compile_key
         )
