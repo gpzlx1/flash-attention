@@ -485,7 +485,8 @@ def _flash_attn_fwd(
     )
 
     requested_use_clc_scheduler = utils._get_use_clc_scheduler_default()
-    requested_disable_2cta = utils._get_disable_2cta_default()
+    # Original 2CTA gate used this environment-derived knob:
+    # requested_disable_2cta = utils._get_disable_2cta_default()
 
     current_stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
 
@@ -531,7 +532,9 @@ def _flash_attn_fwd(
         min_seqlen_k = seqlen_k
     seqlen_q_packgqa = max_seqlen_q * qhead_per_kvhead
     if arch // 10 == 10:
-        q_stage = 2 if seqlen_q_packgqa > tile_m else 1
+        # Original length-dependent specialization:
+        # q_stage = 2 if seqlen_q_packgqa > tile_m else 1
+        q_stage = 2
     else:
         q_stage = 1
 
@@ -541,39 +544,43 @@ def _flash_attn_fwd(
     total_mblocks = batch_size * num_head_kv * num_m_blocks
     num_n_blocks = (seqlen_k_loaded + tile_n - 1) // tile_n
     num_SMs = 132 if is_fake_mode() else torch.cuda.get_device_properties(device).multi_processor_count
-    if num_splits < 1:
-        num_splits = num_splits_heuristic(total_mblocks, num_SMs, num_n_blocks, 128)
-
+    # Original length-dependent SplitKV selection:
+    # if num_splits < 1:
+    #     num_splits = num_splits_heuristic(total_mblocks, num_SMs, num_n_blocks, 128)
+    #
     # SplitKV uses float32 partial output, which doubles the O buffer size
     # in shared memory, causing OOM for diff-headdim (192, 128)
-    if arch // 10 in [10, 11] and head_dim != head_dim_v and num_splits > 1:
-        if num_n_blocks >= 64 and head_dim_v != 512:
-            tile_n = 64
-            num_n_blocks = (seqlen_k_loaded + tile_n - 1) // tile_n
-            num_splits = num_splits_heuristic(total_mblocks, num_SMs, num_n_blocks, 128)
-        else:
-            num_splits = 1
+    # if arch // 10 in [10, 11] and head_dim != head_dim_v and num_splits > 1:
+    #     if num_n_blocks >= 64 and head_dim_v != 512:
+    #         tile_n = 64
+    #         num_n_blocks = (seqlen_k_loaded + tile_n - 1) // tile_n
+    #         num_splits = num_splits_heuristic(total_mblocks, num_SMs, num_n_blocks, 128)
+    #     else:
+    #         num_splits = 1
+    num_splits = 1
 
     is_split_kv = num_splits > 1
     if is_split_kv:
         out_partial = torch.empty(num_splits, *q_batch_seqlen_shape, num_head, head_dim_v, dtype=torch.float32, device=device)
         lse_partial = torch.empty(num_splits, *lse_shape, dtype=torch.float32, device=device)
 
-    use_2cta_instrs = (
-        arch // 10 in [10, 11]
-        and not requested_disable_2cta
-        and not causal
-        and not local
-        and not is_split_kv
-        and cu_seqlens_q is None
-        and seqused_q is None
-        and not use_block_sparsity
-        and page_size in [None, 128]
-        and int(math.ceil(head_dim / 16) * 16) in [128, 192]
-        and int(math.ceil(head_dim_v / 16) * 16) == 128
-        and seqlen_q_packgqa > 2 * tile_m
-        and (tile_m % qhead_per_kvhead == 0 or not pack_gqa)
-    )
+    # Original length-dependent 2CTA forward gate:
+    # use_2cta_instrs = (
+    #     arch // 10 in [10, 11]
+    #     and not requested_disable_2cta
+    #     and not causal
+    #     and not local
+    #     and not is_split_kv
+    #     and cu_seqlens_q is None
+    #     and seqused_q is None
+    #     and not use_block_sparsity
+    #     and page_size in [None, 128]
+    #     and int(math.ceil(head_dim / 16) * 16) in [128, 192]
+    #     and int(math.ceil(head_dim_v / 16) * 16) == 128
+    #     and seqlen_q_packgqa > 2 * tile_m
+    #     and (tile_m % qhead_per_kvhead == 0 or not pack_gqa)
+    # )
+    use_2cta_instrs = False
 
     # hd=256 2CTA forward uses dedicated kernel (SM100 only)
     use_dedicated_hd256_kernel = arch // 10 == 10 and head_dim == 256 and head_dim_v == 256
@@ -1720,8 +1727,11 @@ def _flash_attn_bwd(
             get_broadcast_dims(v),
             get_broadcast_dims(dout),
             # Prevent TVM stride poisoning when only one block is present.
-            (seqlen_q_rounded // m_block_size == 1),
-            (seqlen_k_rounded // n_block_size == 1),
+            # Original length-dependent specialization:
+            # (seqlen_q_rounded // m_block_size == 1),
+            # (seqlen_k_rounded // n_block_size == 1),
+            False,
+            False,
         )
     else:
         compile_key = (
@@ -1760,8 +1770,11 @@ def _flash_attn_bwd(
             get_broadcast_dims(v),
             get_broadcast_dims(dout),
             # Prevent TVM stride poisoning when only one block is present.
-            (seqlen_q_rounded // m_block_size == 1),
-            (seqlen_k_rounded // n_block_size == 1),
+            # Original length-dependent specialization:
+            # (seqlen_q_rounded // m_block_size == 1),
+            # (seqlen_k_rounded // n_block_size == 1),
+            False,
+            False,
         )
 
     if compile_key not in _flash_attn_bwd.compile_cache:
