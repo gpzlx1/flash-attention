@@ -3,6 +3,7 @@
 
 import os
 import math
+import warnings
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Optional, Tuple, Callable
@@ -82,6 +83,16 @@ def _get_device_arch():
 def _log_compile(kernel_name: str, compile_key: tuple, kernel: object | None = None) -> None:
     kernel_desc = kernel_name if kernel is None else f"{kernel_name} ({type(kernel).__name__})"
     print(f"Compiling {kernel_desc}; compile_key={compile_key!r}")
+
+
+_forced_hyperparam_warnings: set[str] = set()
+
+
+def _warn_forced_hyperparam_once(key: str, message: str) -> None:
+    if key not in _forced_hyperparam_warnings:
+        warnings.warn(message, RuntimeWarning, stacklevel=3)
+        _forced_hyperparam_warnings.add(key)
+
 
 def _validate_head_dims(head_dim: int, head_dim_v: int, compute_capability: int, alignment: int) -> None:
     """Validate head dimension constraints based on compute capability."""
@@ -487,6 +498,7 @@ def _flash_attn_fwd(
     requested_use_clc_scheduler = utils._get_use_clc_scheduler_default()
     # Original 2CTA gate used this environment-derived knob:
     # requested_disable_2cta = utils._get_disable_2cta_default()
+    requested_disable_2cta = utils._get_disable_2cta_default()
 
     current_stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
 
@@ -532,6 +544,13 @@ def _flash_attn_fwd(
         min_seqlen_k = seqlen_k
     seqlen_q_packgqa = max_seqlen_q * qhead_per_kvhead
     if arch // 10 == 10:
+        original_q_stage = 2 if seqlen_q_packgqa > tile_m else 1
+        if original_q_stage != 2:
+            _warn_forced_hyperparam_once(
+                "fwd_q_stage",
+                "FA4 CuTe compile-key stabilization is forcing SM100 forward q_stage=2 "
+                f"(original length-dependent q_stage would be {original_q_stage}).",
+            )
         # Original length-dependent specialization:
         # q_stage = 2 if seqlen_q_packgqa > tile_m else 1
         q_stage = 2
@@ -544,6 +563,17 @@ def _flash_attn_fwd(
     total_mblocks = batch_size * num_head_kv * num_m_blocks
     num_n_blocks = (seqlen_k_loaded + tile_n - 1) // tile_n
     num_SMs = 132 if is_fake_mode() else torch.cuda.get_device_properties(device).multi_processor_count
+    original_num_splits = (
+        num_splits_heuristic(total_mblocks, num_SMs, num_n_blocks, 128)
+        if num_splits < 1
+        else num_splits
+    )
+    if original_num_splits != 1:
+        _warn_forced_hyperparam_once(
+            "fwd_num_splits",
+            "FA4 CuTe compile-key stabilization is forcing num_splits=1 / SplitKV off "
+            f"(original requested or heuristic num_splits would be {original_num_splits}).",
+        )
     # Original length-dependent SplitKV selection:
     # if num_splits < 1:
     #     num_splits = num_splits_heuristic(total_mblocks, num_SMs, num_n_blocks, 128)
@@ -580,6 +610,27 @@ def _flash_attn_fwd(
     #     and seqlen_q_packgqa > 2 * tile_m
     #     and (tile_m % qhead_per_kvhead == 0 or not pack_gqa)
     # )
+    original_use_2cta_instrs = (
+        arch // 10 in [10, 11]
+        and not requested_disable_2cta
+        and not causal
+        and not local
+        and not is_split_kv
+        and cu_seqlens_q is None
+        and seqused_q is None
+        and not use_block_sparsity
+        and page_size in [None, 128]
+        and int(math.ceil(head_dim / 16) * 16) in [128, 192]
+        and int(math.ceil(head_dim_v / 16) * 16) == 128
+        and seqlen_q_packgqa > 2 * tile_m
+        and (tile_m % qhead_per_kvhead == 0 or not pack_gqa)
+    )
+    if original_use_2cta_instrs:
+        _warn_forced_hyperparam_once(
+            "fwd_use_2cta_instrs",
+            "FA4 CuTe compile-key stabilization is forcing forward use_2cta_instrs=False "
+            "although the original length-dependent gate would enable it.",
+        )
     use_2cta_instrs = False
 
     # hd=256 2CTA forward uses dedicated kernel (SM100 only)
@@ -1448,6 +1499,16 @@ def _flash_attn_bwd(
     num_n_blocks = seqlen_k_rounded // n_block_size
     if cluster_size == 2 and num_n_blocks % cluster_size != 0:
         seqlen_k_rounded = seqlen_k_rounded + n_block_size
+    original_bwd_single_block_flags = (
+        seqlen_q_rounded // m_block_size == 1,
+        seqlen_k_rounded // n_block_size == 1,
+    )
+    if any(original_bwd_single_block_flags):
+        _warn_forced_hyperparam_once(
+            "bwd_single_block_flags",
+            "FA4 CuTe compile-key stabilization is forcing backward single-block "
+            f"compile-key flags to False (original flags would be {original_bwd_single_block_flags}).",
+        )
 
     if cu_seqlens_k is None:
         assert k.shape == (batch_size, seqlen_k, num_head_kv, head_dim)

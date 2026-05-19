@@ -22,6 +22,13 @@ def _clear_compile_caches():
             fn.compile_cache.clear()
 
 
+def _compile_cache_keys(fn):
+    cache = fn.compile_cache
+    if hasattr(cache, "cache"):
+        cache = cache.cache
+    return list(cache.keys())
+
+
 def _randn_qkv(batch_size, seqlen_q, seqlen_k, nheads, headdim, dtype):
     q_ref = torch.randn(
         batch_size, seqlen_q, nheads, headdim, device="cuda", dtype=dtype, requires_grad=True
@@ -70,8 +77,8 @@ def test_forced_sm100_q_stage_and_bwd_single_block_are_correct():
     #   sequence length covers one block.
     _check_flash_against_ref(seqlen_q=64, seqlen_k=64, headdim=128, causal=True)
 
-    fwd_keys = list(_flash_attn_fwd.compile_cache.keys())
-    bwd_keys = list(_flash_attn_bwd.compile_cache.keys())
+    fwd_keys = _compile_cache_keys(_flash_attn_fwd)
+    bwd_keys = _compile_cache_keys(_flash_attn_bwd)
     assert fwd_keys
     assert bwd_keys
     assert all(key[FWD_Q_STAGE_IDX] == 2 for key in fwd_keys)
@@ -89,7 +96,7 @@ def test_forced_disable_2cta_forward_is_correct():
     # portion of the forward 2CTA gate.
     _check_flash_against_ref(seqlen_q=384, seqlen_k=384, headdim=128, causal=False)
 
-    fwd_keys = list(_flash_attn_fwd.compile_cache.keys())
+    fwd_keys = _compile_cache_keys(_flash_attn_fwd)
     assert fwd_keys
     assert all(key[FWD_USE_2CTA_IDX] is False for key in fwd_keys)
 
@@ -107,6 +114,6 @@ def test_forced_num_splits_one_is_correct_for_auto_split_shape():
         seqlen_q=1, seqlen_k=1024, headdim=64, causal=False, num_splits=-1
     )
 
-    fwd_keys = list(_flash_attn_fwd.compile_cache.keys())
+    fwd_keys = _compile_cache_keys(_flash_attn_fwd)
     assert fwd_keys
     assert all(key[FWD_IS_SPLIT_KV_IDX] is False for key in fwd_keys)
