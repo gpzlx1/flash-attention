@@ -1,6 +1,7 @@
 import pytest
 import torch
 
+from flash_attn.cute import utils
 from flash_attn.cute.interface import _flash_attn_bwd, _flash_attn_fwd, flash_attn_func
 from flash_attn.cute.testing import attention_ref
 
@@ -26,7 +27,7 @@ def _compile_cache_keys(fn):
     "seqlen_q,seqlen_k,headdim,causal,num_splits,archs,checks",
     [
         (64, 64, 128, True, 1, (10,), {"q_stage", "bwd_single_block"}),
-        (384, 384, 128, False, 1, (10, 11), {"no_2cta"}),
+        (128, 128, 128, False, 1, (10, 11), {"force_2cta_length_gate"}),
         (1, 1024, 64, False, -1, (9, 10, 11), {"no_splitkv"}),
     ],
 )
@@ -35,6 +36,8 @@ def test_forced_hyperparams_are_correct(
 ):
     if COMPUTE_CAPABILITY not in archs:
         pytest.skip(f"requires compute capability in {archs}")
+    if "force_2cta_length_gate" in checks and utils._get_disable_2cta_default():
+        pytest.skip("2CTA disabled by environment or CUDA version")
     _clear_compile_caches()
     torch.manual_seed(1234)
     torch.cuda.manual_seed(1234)
@@ -60,8 +63,8 @@ def test_forced_hyperparams_are_correct(
     assert fwd_keys
     if "q_stage" in checks:
         assert all(key[FWD_Q_STAGE_IDX] == 2 for key in fwd_keys)
-    if "no_2cta" in checks:
-        assert all(key[FWD_USE_2CTA_IDX] is False for key in fwd_keys)
+    if "force_2cta_length_gate" in checks:
+        assert all(key[FWD_USE_2CTA_IDX] is True for key in fwd_keys)
     if "no_splitkv" in checks:
         assert all(key[FWD_IS_SPLIT_KV_IDX] is False for key in fwd_keys)
     if "bwd_single_block" in checks:

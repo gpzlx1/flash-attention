@@ -586,8 +586,7 @@ def _flash_attn_fwd(
         out_partial = torch.empty(num_splits, *q_batch_seqlen_shape, num_head, head_dim_v, dtype=torch.float32, device=device)
         lse_partial = torch.empty(num_splits, *lse_shape, dtype=torch.float32, device=device)
 
-    # Original length-dependent 2CTA forward gate:
-    original_use_2cta_instrs = (
+    use_2cta_static_conditions = (
         arch // 10 in [10, 11]
         and not requested_disable_2cta
         and not causal
@@ -599,16 +598,17 @@ def _flash_attn_fwd(
         and page_size in [None, 128]
         and int(math.ceil(head_dim / 16) * 16) in [128, 192]
         and int(math.ceil(head_dim_v / 16) * 16) == 128
-        and seqlen_q_packgqa > 2 * tile_m
         and (tile_m % qhead_per_kvhead == 0 or not pack_gqa)
     )
-    if original_use_2cta_instrs:
+    if use_2cta_static_conditions and not (seqlen_q_packgqa > 2 * tile_m):
         _warn_forced_hyperparam_once(
-            "fwd_use_2cta_instrs",
-            "FA4 CuTe compile-key stabilization is forcing forward use_2cta_instrs=False "
-            "although the original length-dependent gate would enable it.",
+            "fwd_use_2cta_length_gate",
+            "FA4 CuTe compile-key stabilization is forcing the forward 2CTA length gate on "
+            "(original length-dependent gate would be False).",
         )
-    use_2cta_instrs = False
+    # Original length-dependent gate:
+    # use_2cta_instrs = use_2cta_static_conditions and seqlen_q_packgqa > 2 * tile_m
+    use_2cta_instrs = use_2cta_static_conditions
 
     # hd=256 2CTA forward uses dedicated kernel (SM100 only)
     use_dedicated_hd256_kernel = arch // 10 == 10 and head_dim == 256 and head_dim_v == 256
