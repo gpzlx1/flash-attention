@@ -3,6 +3,7 @@
 
 import os
 import math
+import warnings
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Optional, Tuple, Callable
@@ -77,6 +78,14 @@ def _get_device_arch():
         return _parse_arch_str(arch_override)
     major, minor = torch.cuda.get_device_capability()
     return major * 10 + int(minor)
+
+_forced_hyperparam_warnings: set[str] = set()
+
+
+def _warn_forced_hyperparam_once(key: str, message: str) -> None:
+    if key not in _forced_hyperparam_warnings:
+        warnings.warn(message, RuntimeWarning, stacklevel=3)
+        _forced_hyperparam_warnings.add(key)
 
 
 def _validate_head_dims(head_dim: int, head_dim_v: int, compute_capability: int, alignment: int) -> None:
@@ -527,7 +536,16 @@ def _flash_attn_fwd(
         min_seqlen_k = seqlen_k
     seqlen_q_packgqa = max_seqlen_q * qhead_per_kvhead
     if arch // 10 == 10:
-        q_stage = 2 if seqlen_q_packgqa > tile_m else 1
+        original_q_stage = 2 if seqlen_q_packgqa > tile_m else 1
+        if original_q_stage != 2:
+            _warn_forced_hyperparam_once(
+                "fwd_q_stage",
+                "FA4 CuTe compile-key stabilization is forcing SM100 forward q_stage=2 "
+                f"(original length-dependent q_stage would be {original_q_stage}).",
+            )
+        # Original length-dependent specialization:
+        # q_stage = 2 if seqlen_q_packgqa > tile_m else 1
+        q_stage = 2
     else:
         q_stage = 1
 
@@ -537,25 +555,38 @@ def _flash_attn_fwd(
     total_mblocks = batch_size * num_head_kv * num_m_blocks
     num_n_blocks = (seqlen_k_loaded + tile_n - 1) // tile_n
     num_SMs = 132 if is_fake_mode() else torch.cuda.get_device_properties(device).multi_processor_count
-    if num_splits < 1:
-        num_splits = num_splits_heuristic(total_mblocks, num_SMs, num_n_blocks, 128)
-
+    original_num_splits = (
+        num_splits_heuristic(total_mblocks, num_SMs, num_n_blocks, 128)
+        if num_splits < 1
+        else num_splits
+    )
+    if original_num_splits != 1:
+        _warn_forced_hyperparam_once(
+            "fwd_num_splits",
+            "FA4 CuTe compile-key stabilization is forcing num_splits=1 / SplitKV off "
+            f"(original requested or heuristic num_splits would be {original_num_splits}).",
+        )
+    # Original length-dependent SplitKV selection:
+    # if num_splits < 1:
+    #     num_splits = num_splits_heuristic(total_mblocks, num_SMs, num_n_blocks, 128)
+    #
     # SplitKV uses float32 partial output, which doubles the O buffer size
     # in shared memory, causing OOM for diff-headdim (192, 128)
-    if arch // 10 in [10, 11] and head_dim != head_dim_v and num_splits > 1:
-        if num_n_blocks >= 64 and head_dim_v != 512:
-            tile_n = 64
-            num_n_blocks = (seqlen_k_loaded + tile_n - 1) // tile_n
-            num_splits = num_splits_heuristic(total_mblocks, num_SMs, num_n_blocks, 128)
-        else:
-            num_splits = 1
+    # if arch // 10 in [10, 11] and head_dim != head_dim_v and num_splits > 1:
+    #     if num_n_blocks >= 64 and head_dim_v != 512:
+    #         tile_n = 64
+    #         num_n_blocks = (seqlen_k_loaded + tile_n - 1) // tile_n
+    #         num_splits = num_splits_heuristic(total_mblocks, num_SMs, num_n_blocks, 128)
+    #     else:
+    #         num_splits = 1
+    num_splits = 1
 
     is_split_kv = num_splits > 1
     if is_split_kv:
         out_partial = torch.empty(num_splits, *q_batch_seqlen_shape, num_head, head_dim_v, dtype=torch.float32, device=device)
         lse_partial = torch.empty(num_splits, *lse_shape, dtype=torch.float32, device=device)
 
-    use_2cta_instrs = (
+    use_2cta_static_conditions = (
         arch // 10 in [10, 11]
         and not requested_disable_2cta
         and not causal
@@ -567,9 +598,17 @@ def _flash_attn_fwd(
         and page_size in [None, 128]
         and int(math.ceil(head_dim / 16) * 16) in [128, 192]
         and int(math.ceil(head_dim_v / 16) * 16) == 128
-        and seqlen_q_packgqa > 2 * tile_m
         and (tile_m % qhead_per_kvhead == 0 or not pack_gqa)
     )
+    if use_2cta_static_conditions and not (seqlen_q_packgqa > 2 * tile_m):
+        _warn_forced_hyperparam_once(
+            "fwd_use_2cta_length_gate",
+            "FA4 CuTe compile-key stabilization is forcing the forward 2CTA length gate on "
+            "(original length-dependent gate would be False).",
+        )
+    # Original length-dependent gate:
+    # use_2cta_instrs = use_2cta_static_conditions and seqlen_q_packgqa > 2 * tile_m
+    use_2cta_instrs = use_2cta_static_conditions
 
     # hd=256 2CTA forward uses dedicated kernel (SM100 only)
     use_dedicated_hd256_kernel = arch // 10 == 10 and head_dim == 256 and head_dim_v == 256
@@ -1434,6 +1473,16 @@ def _flash_attn_bwd(
     num_n_blocks = seqlen_k_rounded // n_block_size
     if cluster_size == 2 and num_n_blocks % cluster_size != 0:
         seqlen_k_rounded = seqlen_k_rounded + n_block_size
+    original_bwd_single_block_flags = (
+        seqlen_q_rounded // m_block_size == 1,
+        seqlen_k_rounded // n_block_size == 1,
+    )
+    if any(original_bwd_single_block_flags):
+        _warn_forced_hyperparam_once(
+            "bwd_single_block_flags",
+            "FA4 CuTe compile-key stabilization is forcing backward single-block "
+            f"compile-key flags to False (original flags would be {original_bwd_single_block_flags}).",
+        )
 
     if cu_seqlens_k is None:
         assert k.shape == (batch_size, seqlen_k, num_head_kv, head_dim)
@@ -1713,8 +1762,11 @@ def _flash_attn_bwd(
             get_broadcast_dims(v),
             get_broadcast_dims(dout),
             # Prevent TVM stride poisoning when only one block is present.
-            (seqlen_q_rounded // m_block_size == 1),
-            (seqlen_k_rounded // n_block_size == 1),
+            # Original length-dependent specialization:
+            # (seqlen_q_rounded // m_block_size == 1),
+            # (seqlen_k_rounded // n_block_size == 1),
+            False,
+            False,
         )
     else:
         compile_key = (
@@ -1753,8 +1805,11 @@ def _flash_attn_bwd(
             get_broadcast_dims(v),
             get_broadcast_dims(dout),
             # Prevent TVM stride poisoning when only one block is present.
-            (seqlen_q_rounded // m_block_size == 1),
-            (seqlen_k_rounded // n_block_size == 1),
+            # Original length-dependent specialization:
+            # (seqlen_q_rounded // m_block_size == 1),
+            # (seqlen_k_rounded // n_block_size == 1),
+            False,
+            False,
         )
 
     if compile_key not in _flash_attn_bwd.compile_cache:
