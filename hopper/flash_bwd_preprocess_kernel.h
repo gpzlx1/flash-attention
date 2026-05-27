@@ -96,6 +96,11 @@ public:
         // deterministic bwd to hang.
         int const* cu_seqlens_k = nullptr;
         int const* seqused_k = nullptr;
+        // When num_batch > 65535, we fold batch into grid.y together with heads
+        // to avoid exceeding the CUDA grid.z dimension limit (65535).
+        // batch_nchunk = 0 means old behavior (bidb = blockIdx.z directly).
+        // Otherwise bidb = blockIdx.z * batch_nchunk + blockIdx.y / num_heads.
+        int batch_nchunk = 0;
     };
 
     // Kernel entry point API
@@ -122,6 +127,7 @@ public:
         int const* seqused = nullptr;
         int const* cu_seqlens_k = nullptr;
         int const* seqused_k = nullptr;
+        int batch_nchunk = 0;
     };
 
     // Convert to underlying arguments. In this case, a simple copy for the aliased type.
@@ -150,7 +156,8 @@ public:
             args.cu_seqlens,
             args.seqused,
             args.cu_seqlens_k,
-            args.seqused_k
+            args.seqused_k,
+            args.batch_nchunk
         };
     }
 
@@ -162,8 +169,10 @@ public:
 
         int const thread_idx = threadIdx.x;
         int const m_block = blockIdx.x;
-        int const bidh = blockIdx.y;
-        int const bidb = blockIdx.z;
+        int const num_heads = get<2>(params.shape_O);
+        int const bidh = params.batch_nchunk == 0 ? int(blockIdx.y) : int(blockIdx.y) % num_heads;
+        int const bidb = params.batch_nchunk == 0 ? int(blockIdx.z) : int(blockIdx.z) * params.batch_nchunk + int(blockIdx.y) / num_heads;
+        if (params.batch_nchunk != 0 && bidb >= params.num_batch) { return; }
 
         flash::SeqlenInfo<Varlen, kBlockM> seqlen_info(bidb, size<0>(params.shape_O), params.cu_seqlens, params.seqused);
         bool const is_varlen = Varlen && params.cu_seqlens;

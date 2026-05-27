@@ -147,6 +147,8 @@ public:
         int const* const num_splits_dynamic_ptr = nullptr;
         int const* const varlen_batch_idx_ptr = nullptr;
         int* const semaphore_to_reset = nullptr;
+        int batch_nchunk = 0;
+        int num_batch = 0;
     };
 
     // Kernel entry point API
@@ -167,6 +169,8 @@ public:
         int const* const num_splits_dynamic_ptr = nullptr;
         int const* const varlen_batch_idx_ptr = nullptr;
         int* const semaphore_to_reset = nullptr;
+        int batch_nchunk = 0;
+        int num_batch = 0;
     };
 
     // Convert to underlying arguments. In this case, a simple copy for the aliased type.
@@ -191,7 +195,8 @@ public:
             args.num_splits_dynamic_ptr,
             args.varlen_batch_idx_ptr,
             args.semaphore_to_reset,
-            
+            args.batch_nchunk,
+            args.num_batch,
         };
     }
 
@@ -206,15 +211,19 @@ public:
 
         int const thread_idx = threadIdx.x;
         int const m_block = blockIdx.x;
-        int const k_block = blockIdx.y;
-        int const maybe_virtual_batch = blockIdx.z;
-        int const batch = params.varlen_batch_idx_ptr ? params.varlen_batch_idx_ptr[maybe_virtual_batch] : maybe_virtual_batch;
-        int const num_splits = params.num_splits_dynamic_ptr ? params.num_splits_dynamic_ptr[maybe_virtual_batch] : get<1>(params.shape_LSE_partial);
+        int const num_k_blocks = params.batch_nchunk == 0 ? int(gridDim.y) : int(gridDim.y) / params.batch_nchunk;
+        int const k_block = params.batch_nchunk == 0 ? int(blockIdx.y) : int(blockIdx.y) % num_k_blocks;
+        int const maybe_virtual_batch = params.batch_nchunk == 0
+            ? int(blockIdx.z)
+            : int(blockIdx.z) * params.batch_nchunk + int(blockIdx.y) / num_k_blocks;
 
         if (params.semaphore_to_reset && threadIdx.x == 0 && blockIdx.x == gridDim.x - 1 && blockIdx.y == gridDim.y - 1 && blockIdx.z == gridDim.z - 1) {
             cutlass::arch::wait_on_dependent_grids();
             *params.semaphore_to_reset = 0;
         }
+        if (params.batch_nchunk != 0 && maybe_virtual_batch >= params.num_batch) { return; }
+        int const batch = params.varlen_batch_idx_ptr ? params.varlen_batch_idx_ptr[maybe_virtual_batch] : maybe_virtual_batch;
+        int const num_splits = params.num_splits_dynamic_ptr ? params.num_splits_dynamic_ptr[maybe_virtual_batch] : get<1>(params.shape_LSE_partial);
         if (num_splits <= 1) { return; }
         flash::SeqlenInfo<Varlen, kBlockM> seqlen_info{batch, size<0>(params.shape_LSE_partial), params.cu_seqlens, params.seqused};
         int const offset = seqlen_info.offset;

@@ -37,6 +37,18 @@ void run_flash_bwd(Flash_bwd_params &params, cudaStream_t stream) {
     using TileShape_MNK = cute::Shape<Int<kBlockM>, Int<kBlockN>, Int<kHeadDim>>;
     using ClusterShape = cute::Shape<_1, Int<1>, _1>;  // Currently doesn't not support cluster
 
+    static constexpr int kGridDimYZLimit = 65535;
+    auto compute_grid = [](int num_tile_blocks, int num_heads, int num_batch, int& batch_nchunk) -> dim3 {
+        if (num_batch <= kGridDimYZLimit) {
+            batch_nchunk = 0;
+            return dim3(num_tile_blocks, num_heads, num_batch);
+        }
+        batch_nchunk = kGridDimYZLimit / num_heads;
+        int grid_y = num_heads * batch_nchunk;
+        int grid_z = (num_batch + batch_nchunk - 1) / batch_nchunk;
+        return dim3(num_tile_blocks, grid_y, grid_z);
+    };
+
     int const total_q_padded_rounded = cute::round_up(params.total_q + params.b * kBlockM, kBlockM);
     int const total_k_padded_rounded = cute::round_up(params.total_k + params.b * kBlockN, kBlockN);
     bool const is_varlen_q = params.cu_seqlens_q;
@@ -75,11 +87,14 @@ void run_flash_bwd(Flash_bwd_params &params, cudaStream_t stream) {
         params.cu_seqlens_q,
         params.seqused_q,
         params.cu_seqlens_k,
-        params.seqused_k
+        params.seqused_k,
+        0  // batch_nchunk, filled below
     };
-    typename PreprocessKernel::Params preprocess_params = PreprocessKernel::to_underlying_arguments(preprocess_args);
     int num_m_block = cute::ceil_div(params.seqlen_q, kBlockM);
-    dim3 grid_m(num_m_block, params.h, params.b);
+    int preprocess_batch_nchunk = 0;
+    dim3 grid_m = compute_grid(num_m_block, params.h, params.b, preprocess_batch_nchunk);
+    preprocess_args.batch_nchunk = preprocess_batch_nchunk;
+    typename PreprocessKernel::Params preprocess_params = PreprocessKernel::to_underlying_arguments(preprocess_args);
     CHECK_CUTLASS(cutlass::kernel_launch<PreprocessKernel>(grid_m, PreprocessKernel::MaxThreadsPerBlock, PreprocessKernel::SharedStorageSize, stream, preprocess_params, false /*launch_with_pdl*/));
 
     // Stages_dS_or_QSm80 is Stages_dS if Sm90 and Stages if Sm80
@@ -231,6 +246,9 @@ void run_flash_bwd(Flash_bwd_params &params, cudaStream_t stream) {
         typename AttnKernel::CollectiveMainloop::TiledMmadQ,
         AttnKernel::CollectiveMainloop::dQ_swapAB
         >;
+    int num_m_block_postprocess = cute::ceil_div(params.seqlen_q, get<0>(TileShape_MK{}));
+    int postprocess_batch_nchunk = 0;
+    dim3 grid_m_postprocess = compute_grid(num_m_block_postprocess, params.h, params.b, postprocess_batch_nchunk);
     typename PostprocessKernel::Arguments postprocess_args {
         static_cast<ElementAccum const*>(params.dq_accum_ptr),
         {seqlen_q_rounded * params.d_rounded, params.h, batch_q},  // shape_dQaccum
@@ -240,11 +258,11 @@ void run_flash_bwd(Flash_bwd_params &params, cudaStream_t stream) {
         {params.dq_row_stride, _1{}, params.dq_head_stride, params.dq_batch_stride},  // stride_dQ
         params.scale_softmax,
         params.cu_seqlens_q,
-        params.seqused_q
+        params.seqused_q,
+        postprocess_batch_nchunk,
+        params.b
     };
     typename PostprocessKernel::Params postprocess_params = PostprocessKernel::to_underlying_arguments(postprocess_args);
-    int num_m_block_postprocess = cute::ceil_div(params.seqlen_q, get<0>(TileShape_MK{}));
-    dim3 grid_m_postprocess(num_m_block_postprocess, params.h, params.b);
     int smem_size_postprocess = PostprocessKernel::SharedStorageSize;
     if (smem_size_postprocess >= 48 * 1024) {
         CHECK_CUDA(cudaFuncSetAttribute(cutlass::device_kernel<PostprocessKernel>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size_postprocess));
@@ -258,6 +276,9 @@ void run_flash_bwd(Flash_bwd_params &params, cudaStream_t stream) {
             typename AttnKernel::CollectiveMainloop::TiledMmadKV,
             AttnKernel::CollectiveMainloop::dKV_swapAB
             >;
+        int num_n_block_postprocess = cute::ceil_div(params.seqlen_k, get<0>(TileShape_NK{}));
+        int postprocess_dkv_batch_nchunk = 0;
+        dim3 grid_n_postprocess = compute_grid(num_n_block_postprocess, params.h_k, params.b, postprocess_dkv_batch_nchunk);
         typename PostprocessKerneldKV::Arguments postprocess_dK_args {
             static_cast<ElementAccum const*>(params.dk_accum_ptr),
             {seqlen_k_rounded * params.d_rounded, params.h_k, batch_k},  // shape_dKaccum
@@ -267,7 +288,9 @@ void run_flash_bwd(Flash_bwd_params &params, cudaStream_t stream) {
             {params.dk_row_stride, _1{}, params.dk_head_stride, params.dk_batch_stride},  // stride_dK
             1.f,
             params.cu_seqlens_k,
-            params.seqused_k
+            params.seqused_k,
+            postprocess_dkv_batch_nchunk,
+            params.b
         };
         typename PostprocessKerneldKV::Params postprocess_dK_params = PostprocessKerneldKV::to_underlying_arguments(postprocess_dK_args);
         typename PostprocessKerneldKV::Arguments postprocess_dV_args {
@@ -279,11 +302,11 @@ void run_flash_bwd(Flash_bwd_params &params, cudaStream_t stream) {
             {params.dv_row_stride, _1{}, params.dv_head_stride, params.dv_batch_stride},  // stride_dV
             1.f,
             params.cu_seqlens_k,
-            params.seqused_k
+            params.seqused_k,
+            postprocess_dkv_batch_nchunk,
+            params.b
         };
         typename PostprocessKerneldKV::Params postprocess_dV_params = PostprocessKerneldKV::to_underlying_arguments(postprocess_dV_args);
-        int num_n_block_postprocess = cute::ceil_div(params.seqlen_k, get<0>(TileShape_NK{}));
-        dim3 grid_n_postprocess(num_n_block_postprocess, params.h_k, params.b);
         int smem_size_postprocess = PostprocessKerneldKV::SharedStorageSize;
         if (smem_size_postprocess >= 48 * 1024) {
             CHECK_CUDA(cudaFuncSetAttribute(cutlass::device_kernel<PostprocessKerneldKV>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size_postprocess));

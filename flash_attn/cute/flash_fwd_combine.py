@@ -274,7 +274,7 @@ class FlashAttentionForwardCombine:
 
         smem_size = SharedStorage.size_in_bytes()
 
-        # Grid dimensions: (ceil_div(seqlen, m_block), ceil_div(head_dim, k_block), num_head * batch)
+        # Grid dimensions: (ceil_div(seqlen, m_block), ceil_div(head_dim, k_block), batch)
         seqlen = mO_partial.shape[0]
         num_head = mO_partial.shape[3]
         batch_size = (
@@ -287,11 +287,17 @@ class FlashAttentionForwardCombine:
         seqlen_divmod = FastDivmodDivisor(seqlen)
         head_divmod = FastDivmodDivisor(num_head)
 
-        grid_dim = (
-            cute.ceil_div(seqlen * num_head, self.tile_m),
-            cute.ceil_div(self.head_dim, self.k_block_size),
-            batch_size,
-        )
+        kGridDimYZLimit = 65535
+        num_k_blocks = cute.ceil_div(self.head_dim, self.k_block_size)
+        batch_nchunk = Int32(0)
+        grid_x = cute.ceil_div(seqlen * num_head, self.tile_m)
+        grid_y = num_k_blocks
+        grid_z = batch_size
+        if batch_size > kGridDimYZLimit:
+            batch_nchunk = kGridDimYZLimit // num_k_blocks
+            grid_y = num_k_blocks * batch_nchunk
+            grid_z = (batch_size + batch_nchunk - 1) // batch_nchunk
+        grid_dim = (grid_x, grid_y, grid_z)
 
         self.kernel(
             mO_partial,
@@ -313,6 +319,9 @@ class FlashAttentionForwardCombine:
             seqlen_divmod,
             head_divmod,
             varlen,
+            batch_size,
+            batch_nchunk,
+            num_k_blocks,
         ).launch(
             grid=grid_dim,
             block=[self.num_threads, 1, 1],
@@ -342,10 +351,20 @@ class FlashAttentionForwardCombine:
         seqlen_divmod: FastDivmodDivisor,
         head_divmod: FastDivmodDivisor,
         varlen: cutlass.Constexpr[bool],
+        num_batch: Int32 = 0,
+        batch_nchunk: Int32 = 0,
+        num_k_blocks_arg: Int32 = 0,
     ):
         # Thread and block indices
         tidx, _, _ = cute.arch.thread_idx()
-        m_block, k_block, maybe_virtual_batch = cute.arch.block_idx()
+        m_block, raw_y, raw_z = cute.arch.block_idx()
+
+        if batch_nchunk > 0:
+            k_block = raw_y % num_k_blocks_arg
+            maybe_virtual_batch = raw_z * batch_nchunk + raw_y // num_k_blocks_arg
+        else:
+            k_block = raw_y
+            maybe_virtual_batch = raw_z
 
         # Map virtual batch index to real batch index (for persistent tile schedulers)
         batch_idx = (
@@ -364,15 +383,19 @@ class FlashAttentionForwardCombine:
         sO = storage.sO.get_tensor(smem_layout_o)
 
         # Handle semaphore reset — wait for dependent grids first
+        # Use raw grid indices so the physically-last CTA always performs the reset
         if const_expr(semaphore_to_reset is not None):
             if (
                 tidx == 0
                 and m_block == cute.arch.grid_dim()[0] - 1
-                and k_block == cute.arch.grid_dim()[1] - 1
-                and maybe_virtual_batch == cute.arch.grid_dim()[2] - 1
+                and raw_y == cute.arch.grid_dim()[1] - 1
+                and raw_z == cute.arch.grid_dim()[2] - 1
             ):
                 cute.arch.griddepcontrol_wait()
                 semaphore_to_reset[0] = 0
+
+        if batch_nchunk > 0 and maybe_virtual_batch >= num_batch:
+            return
 
         # Get number of splits (use maybe_virtual_batch for per-batch-slot splits)
         num_splits = (

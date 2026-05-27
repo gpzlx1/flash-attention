@@ -39,16 +39,27 @@ void run_flash_fwd_combine(Flash_fwd_params &params, cudaStream_t stream, bool e
         params.cu_seqlens_q, params.seqused_q, params.num_splits_dynamic_ptr, params.varlen_batch_idx_ptr, params.tile_count_semaphore
     };
 
-    typename CombineKernel::Params kernel_params = CombineKernel::to_underlying_arguments(args);
     int num_blocks_k = cute::ceil_div(params.dv, kBlockK);
     int num_blocks_m = cute::ceil_div(params.seqlen_q * params.h, kBlockM);
-    dim3 grid_m(num_blocks_m, num_blocks_k, params.b);
+    static constexpr int kGridDimYZLimit = 65535;
+    int combine_batch_nchunk = 0;
+    dim3 grid_m;
+    if (params.b <= kGridDimYZLimit) {
+        grid_m = dim3(num_blocks_m, num_blocks_k, params.b);
+    } else {
+        combine_batch_nchunk = kGridDimYZLimit / num_blocks_k;
+        int grid_y = num_blocks_k * combine_batch_nchunk;
+        int grid_z = (params.b + combine_batch_nchunk - 1) / combine_batch_nchunk;
+        grid_m = dim3(num_blocks_m, grid_y, grid_z);
+    }
+    args.batch_nchunk = combine_batch_nchunk;
+    args.num_batch = params.b;
+    typename CombineKernel::Params kernel_params = CombineKernel::to_underlying_arguments(args);
     auto kernel = cutlass::device_kernel<CombineKernel>;
     int smem_size = CombineKernel::SharedStorageSize;
     if (smem_size >= 48 * 1024) {
         CHECK_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
     }
-    // kernel<<<grid_m, CombineKernel::MaxThreadsPerBlock, smem_size, stream>>>(kernel_params);
     CHECK_CUTLASS(cutlass::kernel_launch<CombineKernel>(grid_m, CombineKernel::MaxThreadsPerBlock, smem_size, stream, kernel_params, Arch >= 90 && enable_pdl /*launch_with_pdl*/));
 }
 

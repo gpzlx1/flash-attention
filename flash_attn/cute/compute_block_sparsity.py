@@ -62,8 +62,16 @@ class BlockSparsityKernel:
             )
 
         batch_size, num_heads, num_m_blocks, num_n_blocks = self.mask_idx.shape
-        # launch 1 CTA per m block
-        grid = [num_m_blocks, num_heads, batch_size]
+
+        kGridDimYZLimit = 65535
+        batch_nchunk = Int32(0)
+        grid_y = num_heads
+        grid_z = batch_size
+        if batch_size > kGridDimYZLimit:
+            batch_nchunk = kGridDimYZLimit // num_heads
+            grid_y = num_heads * batch_nchunk
+            grid_z = (batch_size + batch_nchunk - 1) // batch_nchunk
+        grid = [num_m_blocks, grid_y, grid_z]
 
         if const_expr(self.use_fast_sampling):
             num_threads = 5
@@ -81,6 +89,9 @@ class BlockSparsityKernel:
             seqlen_q,
             seqlen_k,
             aux_tensors,
+            batch_size,
+            batch_nchunk,
+            num_heads,
         ).launch(grid=grid, block=[num_threads, 1, 1])
 
     @cute.kernel
@@ -94,11 +105,22 @@ class BlockSparsityKernel:
         seqlen_q: Int32,
         seqlen_k: Int32,
         aux_tensors: Optional[list] = None,
+        num_batch: Int32 = 0,
+        batch_nchunk: Int32 = 0,
+        num_heads_arg: Int32 = 0,
     ):
         tidx, _, _ = cute.arch.thread_idx()
         warp_idx = cute.arch.warp_idx()
         lane_id = cute.arch.lane_idx()
-        m_block, head_idx, batch_idx = cute.arch.block_idx()
+        m_block, raw_y, raw_z = cute.arch.block_idx()
+        if batch_nchunk > 0:
+            head_idx = raw_y % num_heads_arg
+            batch_idx = raw_z * batch_nchunk + raw_y // num_heads_arg
+            if batch_idx >= num_batch:
+                return
+        else:
+            head_idx = raw_y
+            batch_idx = raw_z
 
         ssa = partial(scalar_to_ssa, dtype=Int32)
 
