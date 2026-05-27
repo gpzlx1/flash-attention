@@ -118,6 +118,8 @@ public:
         float const softmax_scale;
         int const* cu_seqlens = nullptr;
         int const* seqused = nullptr;
+        int batch_nchunk = 0;
+        int num_batch = 0;
     };
 
     // Kernel entry point API
@@ -131,6 +133,8 @@ public:
         float const softmax_scale;
         int const* cu_seqlens = nullptr;
         int const* seqused = nullptr;
+        int batch_nchunk = 0;
+        int num_batch = 0;
     };
 
     // Convert to underlying arguments. In this case, a simple copy for the aliased type.
@@ -146,7 +150,9 @@ public:
             args.stride_dQ,
             args.softmax_scale,
             args.cu_seqlens,
-            args.seqused
+            args.seqused,
+            args.batch_nchunk,
+            args.num_batch
         };
     }
 
@@ -164,8 +170,10 @@ public:
 
         int const thread_idx = threadIdx.x;
         int const m_block = blockIdx.x;
-        int const bidh = blockIdx.y;
-        int const bidb = blockIdx.z;
+        int const num_heads = get<2>(params.shape_dQ);
+        int const bidh = params.batch_nchunk == 0 ? int(blockIdx.y) : int(blockIdx.y) % num_heads;
+        int const bidb = params.batch_nchunk == 0 ? int(blockIdx.z) : int(blockIdx.z) * params.batch_nchunk + int(blockIdx.y) / num_heads;
+        if (params.batch_nchunk != 0 && bidb >= params.num_batch) { return; }
 
         flash::SeqlenInfo<true /*Varlen*/, kBlockM> seqlen_info(bidb, size<0>(params.shape_dQ), params.cu_seqlens, params.seqused);
         bool const is_varlen = params.cu_seqlens;

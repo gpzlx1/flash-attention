@@ -40,6 +40,8 @@ public:
 
     using SharedStorage = int;
 
+    static constexpr int kGridDimYZLimit = 65535;
+
     // Device side kernel params
     struct Params {
         int const num_blocks, num_head, num_batch, num_splits;
@@ -49,22 +51,32 @@ public:
         int const* const cu_seqlens;
         int const* const seqused;
         int const* const num_splits_dynamic_ptr = nullptr;
+        int batch_nchunk = 0;
     };
 
     static Params
     to_underlying_arguments(TileSchedulerArguments const& args) {
         assert(!Split || !Varlen || args.num_splits_dynamic_ptr != nullptr);
         assert(!Split || !Varlen || args.num_splits < (1 << 16)); // We use the top 16 bits to store num_splits
+        int const grid_y_base = (!Split ? 1 : args.num_splits) * args.num_head;
+        int const batch_nchunk = args.num_batch > kGridDimYZLimit ? kGridDimYZLimit / grid_y_base : 0;
         return {args.num_blocks, args.num_head, args.num_batch, !Split ? 1 : args.num_splits,
                 args.qhead_per_khead, args.seqlen,
                 cutlass::FastDivmod(!Split ? 1 : args.num_splits),
                 !Varlen ? nullptr : args.cu_seqlens, !Varlen ? nullptr : args.seqused,
-                args.num_splits_dynamic_ptr};
+                args.num_splits_dynamic_ptr, batch_nchunk};
     }
 
     static dim3
     get_grid_shape(Params const& params, int num_sm) {
-        return {uint32_t(params.num_blocks), uint32_t((!Split ? 1 : params.num_splits) * params.num_head), uint32_t(params.num_batch)};
+        int const grid_y_base = (!Split ? 1 : params.num_splits) * params.num_head;
+        if (params.batch_nchunk == 0) {
+            return {uint32_t(params.num_blocks), uint32_t(grid_y_base), uint32_t(params.num_batch)};
+        } else {
+            int const grid_y = grid_y_base * params.batch_nchunk;
+            int const grid_z = (params.num_batch + params.batch_nchunk - 1) / params.batch_nchunk;
+            return {uint32_t(params.num_blocks), uint32_t(grid_y), uint32_t(grid_z)};
+        }
     }
 
     struct WorkTileInfo {
@@ -94,22 +106,33 @@ public:
     CUTLASS_DEVICE
     WorkTileInfo
     get_initial_work(Params const& params) const {
-        WorkTileInfo work_info {int(kBackwardInN ? gridDim.x - 1 - blockIdx.x : blockIdx.x), int(blockIdx.y), int(blockIdx.z), 0};
+        int bidh_or_split, bidb;
+        if (params.batch_nchunk == 0) {
+            bidh_or_split = int(blockIdx.y);
+            bidb = int(blockIdx.z);
+        } else {
+            int const grid_y_base = (!Split ? 1 : params.num_splits) * params.num_head;
+            bidh_or_split = int(blockIdx.y) % grid_y_base;
+            bidb = int(blockIdx.z) * params.batch_nchunk + int(blockIdx.y) / grid_y_base;
+        }
+        WorkTileInfo work_info {int(kBackwardInN ? gridDim.x - 1 - blockIdx.x : blockIdx.x), bidh_or_split, bidb, 0};
         if constexpr (Split) {
             int split_idx;
             work_info.bidh = params.nsplits_divmod.divmod(split_idx, work_info.bidh);
             work_info.split_idx = split_idx;
         }
-        bool is_valid_tile = true;
+        bool is_valid_tile = params.batch_nchunk == 0 || bidb < params.num_batch;
         if constexpr (Varlen) {
-            int seqlen = params.seqused
-                ? params.seqused[work_info.bidb]
-                : (params.cu_seqlens ? params.cu_seqlens[work_info.bidb + 1] - params.cu_seqlens[work_info.bidb] : params.seqlen);
+            int seqlen = !is_valid_tile ? 0
+                : (params.seqused
+                    ? params.seqused[work_info.bidb]
+                    : (params.cu_seqlens ? params.cu_seqlens[work_info.bidb + 1] - params.cu_seqlens[work_info.bidb] : params.seqlen));
             if constexpr (PackGQA) { seqlen *= params.qhead_per_khead; }
-            is_valid_tile = work_info.block_idx * kBlock < seqlen;
+            is_valid_tile &= work_info.block_idx * kBlock < seqlen;
         }
         if constexpr (Varlen && Split) {
-            int num_splits_dynamic = params.num_splits_dynamic_ptr ? params.num_splits_dynamic_ptr[work_info.bidb] : params.num_splits;
+            int num_splits_dynamic = !is_valid_tile ? 0
+                : (params.num_splits_dynamic_ptr ? params.num_splits_dynamic_ptr[work_info.bidb] : params.num_splits);
             is_valid_tile &= work_info.split_idx < num_splits_dynamic;
             // Use the top 16 bits to store num_splits
             work_info.split_idx |= (num_splits_dynamic << 16);
