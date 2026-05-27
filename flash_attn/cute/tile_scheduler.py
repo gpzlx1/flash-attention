@@ -168,6 +168,8 @@ class TileSchedulerArguments(ParamsBase):
 
 
 class SingleTileScheduler:
+    kGridDimYZLimit = 65535
+
     @dataclass
     class Params(ParamsBase):
         num_block: Int32
@@ -175,20 +177,30 @@ class SingleTileScheduler:
         num_batch: Int32
         num_splits: Int32
         num_splits_divmod: FastDivmodDivisor
+        batch_nchunk: Int32
+        grid_y_base: Int32
         is_split_kv: cutlass.Constexpr[bool] = False
         cluster_shape_mn: cutlass.Constexpr[Tuple[int, int]] = (1, 1)
         use_cluster_idx: cutlass.Constexpr[bool] = False
 
         @staticmethod
+        @cute.jit
         def create(
             args: TileSchedulerArguments, *, loc=None, ip=None
         ) -> "SingleTileScheduler.Params":
+            grid_y_base = args.num_head * args.num_splits
+            kLimit = SingleTileScheduler.kGridDimYZLimit
+            batch_nchunk = Int32(0)
+            if args.num_batch > kLimit:
+                batch_nchunk = kLimit // grid_y_base
             return SingleTileScheduler.Params(
                 args.num_block,
                 args.num_head,
                 args.num_batch,
                 args.num_splits,
                 FastDivmodDivisor(args.num_splits),
+                batch_nchunk,
+                grid_y_base,
                 args.is_split_kv,
                 args.cluster_shape_mn,
                 args.use_cluster_idx,
@@ -226,6 +238,7 @@ class SingleTileScheduler:
 
     # called by host
     @staticmethod
+    @cute.jit
     def get_grid_shape(
         params: Params,
         *,
@@ -235,25 +248,33 @@ class SingleTileScheduler:
         # TODO: this hard-codes the fact that we only use cluster = (1, 1) or (2, 1)
         assert params.cluster_shape_mn[1] == 1, "Only cluster_shape_mn[1] == 1 is supported"
         if const_expr(params.use_cluster_idx):
-            # Grid must have num_block * cluster_m physical blocks so that there are num_block clusters
             grid_x = params.num_block * params.cluster_shape_mn[0]
         else:
             grid_x = cute.round_up(params.num_block, params.cluster_shape_mn[0])
-        return (
-            grid_x,
-            params.num_head * params.num_splits,
-            params.num_batch,
-        )
+        grid_y = params.num_head * params.num_splits
+        grid_z = params.num_batch
+        if params.batch_nchunk > 0:
+            grid_y = params.grid_y_base * params.batch_nchunk
+            grid_z = (params.num_batch + params.batch_nchunk - 1) // params.batch_nchunk
+        return (grid_x, grid_y, grid_z)
 
+    @cute.jit
     def get_current_work(self, *, loc=None, ip=None) -> WorkTileInfo:
         block_idx, head_idx, batch_idx = self._blk_coord
+        if self.params.batch_nchunk > 0:
+            head_idx = self._blk_coord[1] % self.params.grid_y_base
+            batch_idx = (
+                self._blk_coord[2] * self.params.batch_nchunk
+                + self._blk_coord[1] // self.params.grid_y_base
+            )
         if const_expr(self.params.is_split_kv):
             head_idx, split_idx = divmod(head_idx, self.params.num_splits_divmod)
         else:
             split_idx = Int32(0)
+        is_valid = (batch_idx < self.params.num_batch) if self._is_first_block else False
         return WorkTileInfo(
             (block_idx, head_idx, batch_idx, split_idx),
-            self._is_first_block,
+            is_valid,
         )
 
     def initial_work_tile_info(self, *, loc=None, ip=None):
