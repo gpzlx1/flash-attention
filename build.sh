@@ -112,3 +112,25 @@ if [ "$built_any" != true ]; then
     echo "build.sh: no wheel was built." >&2
     exit 1
 fi
+
+# pip checks zipfile.is_zipfile() before tarfile.is_tarfile(). Since wheels are
+# zip files and may sit near the end of the generated .tar.gz, pip can mistake
+# the whole source archive for a zip file. Keep an incompressible tail after the
+# wheels so the embedded wheel zip footer is outside zipfile's end-of-file scan.
+python3 - <<'PY'
+from hashlib import sha256
+from pathlib import Path
+
+out = Path("output/zzzz_pip_archive_padding.bin")
+seed = b"flash-attention-v3-pip-archive-padding"
+size = 256 * 1024
+chunks = []
+written = 0
+counter = 0
+while written < size:
+    chunk = sha256(seed + counter.to_bytes(8, "little")).digest()
+    chunks.append(chunk)
+    written += len(chunk)
+    counter += 1
+out.write_bytes(b"".join(chunks)[:size])
+PY
