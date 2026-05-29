@@ -74,7 +74,9 @@ source "$REPO_ROOT"/setup_ccache.sh
 export MAX_JOBS=$DEFAULT_MAX_JOBS
 echo "MAX_JOBS ${MAX_JOBS}"
 
-git -C "$REPO_ROOT" submodule update --init --recursive
+if [ "$ENABLE_FA2" == "1" ] || [ "$ENABLE_FA3" == "1" ]; then
+    git -C "$REPO_ROOT" submodule update --init --recursive csrc/cutlass
+fi
 
 export FLASH_ATTENTION_FORCE_BUILD=TRUE
 export LDFLAGS=-L/usr/local/cuda/lib64/stubs
