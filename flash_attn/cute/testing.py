@@ -1,13 +1,12 @@
 import math
-from contextlib import nullcontext
 from functools import wraps
 from typing import Optional
 
 import torch
 import torch.nn.functional as F
 from einops import rearrange, repeat
-from torch._guards import active_fake_mode
-from torch._subclasses.fake_tensor import FakeTensorMode
+
+from flash_attn.cute.compile_context import compile_only, is_compile_only
 
 
 class IndexFirstAxis(torch.autograd.Function):
@@ -67,7 +66,7 @@ def unpad_input(hidden_states, attention_mask, unused_mask=None):
     all_masks = (attention_mask + unused_mask) if unused_mask is not None else attention_mask
     seqlens_in_batch = all_masks.sum(dim=-1, dtype=torch.int32)
     used_seqlens_in_batch = attention_mask.sum(dim=-1, dtype=torch.int32)
-    in_fake_mode = active_fake_mode() is not None
+    in_fake_mode = is_compile_only()
     if not in_fake_mode:
         indices = torch.nonzero(all_masks.flatten(), as_tuple=False).flatten()
         max_seqlen_in_batch = seqlens_in_batch.max().item()
@@ -464,8 +463,10 @@ def maybe_fake_tensor_mode(fake: bool = True):
     def decorator(fn):
         @wraps(fn)
         def wrapper(*args, **kwargs):
-            with FakeTensorMode() if fake else nullcontext():
-                return fn(*args, **kwargs)
+            if fake:
+                with compile_only():
+                    return fn(*args, **kwargs)
+            return fn(*args, **kwargs)
 
         return wrapper
 
@@ -473,4 +474,6 @@ def maybe_fake_tensor_mode(fake: bool = True):
 
 
 def is_fake_mode() -> bool:
-    return active_fake_mode() is not None
+    """Backward-compatible alias for tests."""
+
+    return is_compile_only()

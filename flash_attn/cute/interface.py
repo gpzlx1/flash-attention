@@ -15,7 +15,7 @@ import cutlass.cute as cute
 from cutlass import Int32, Float32
 from quack.compile_utils import make_fake_tensor as fake_tensor
 from flash_attn.cute.cache_utils import get_jit_cache
-from flash_attn.cute.testing import is_fake_mode
+from flash_attn.cute.compile_context import is_compile_only
 
 
 if os.environ.get("CUTE_DSL_PTXAS_PATH", None) is not None:
@@ -28,7 +28,10 @@ if os.environ.get("CUTE_DSL_PTXAS_PATH", None) is not None:
 from flash_attn.cute import utils
 from flash_attn.cute import fa_logging
 from flash_attn.cute.cute_dsl_utils import (
-    to_cute_tensor, to_cute_aux_tensor, get_aux_tensor_metadata, get_broadcast_dims,
+    to_cute_tensor,
+    to_cute_aux_tensor,
+    get_aux_tensor_metadata,
+    get_broadcast_dims,
 )
 from flash_attn.cute.flash_fwd import FlashAttentionForwardSm80
 from flash_attn.cute.flash_fwd_sm90 import FlashAttentionForwardSm90
@@ -79,6 +82,7 @@ def _get_device_arch():
     major, minor = torch.cuda.get_device_capability()
     return major * 10 + int(minor)
 
+
 _forced_hyperparam_warnings: set[str] = set()
 
 
@@ -88,7 +92,9 @@ def _warn_forced_hyperparam_once(key: str, message: str) -> None:
         _forced_hyperparam_warnings.add(key)
 
 
-def _validate_head_dims(head_dim: int, head_dim_v: int, compute_capability: int, alignment: int) -> None:
+def _validate_head_dims(
+    head_dim: int, head_dim_v: int, compute_capability: int, alignment: int
+) -> None:
     """Validate head dimension constraints based on compute capability."""
     is_deepseek_shape = head_dim == 192 and head_dim_v == 128
     is_deepseek_mla_absorbed_shape = head_dim == 64 and head_dim_v == 512
@@ -102,7 +108,16 @@ def _validate_head_dims(head_dim: int, head_dim_v: int, compute_capability: int,
             f"head_dim and head_dim_v must be between 8 and 256 and divisible by {alignment}."
         )
     elif compute_capability in [10, 11]:
-        assert (is_standard_range or is_deepseek_shape or is_deepseek_mla_absorbed_shape or is_dedicate_kernel_shape) and head_dim % alignment == 0 and head_dim_v % alignment == 0, (
+        assert (
+            (
+                is_standard_range
+                or is_deepseek_shape
+                or is_deepseek_mla_absorbed_shape
+                or is_dedicate_kernel_shape
+            )
+            and head_dim % alignment == 0
+            and head_dim_v % alignment == 0
+        ), (
             f"(head_dim, head_dim_v)=({head_dim}, {head_dim_v}) is not supported on SM100/SM110. "
             f"head_dim and head_dim_v must be between 8 and 128 and divisible by {alignment}, or (192, 128) for DeepSeek, or (256, 256) for hd256."
         )
@@ -150,6 +165,7 @@ def _tile_size_fwd_sm90(head_dim, head_dim_v, is_causal, is_local, sparse_block_
         tile_n = 64 if is_local else 80
         return FwdConfig(128, tile_n, True, True)
 
+
 @dataclass(frozen=True)
 class BwdConfig:
     m_block_size: int
@@ -176,18 +192,32 @@ def _tile_size_bwd_sm90(head_dim, head_dim_v, causal, local, sparse_block_size_q
     if head_dim <= 64:
         # C++ FA3: 128, 128, 64, ..., 2, 2, true, false, false, 2, 1, 2, 2
         return BwdConfig(
-            m_block_size=128, n_block_size=128,
-            num_stages_Q=2, num_stages_dO=2, num_stages_PdS=2,
-            SdP_swapAB=True, dKV_swapAB=False, dQ_swapAB=False,
-            AtomLayoutMSdP=1, AtomLayoutNdKV=2, AtomLayoutMdQ=2,
+            m_block_size=128,
+            n_block_size=128,
+            num_stages_Q=2,
+            num_stages_dO=2,
+            num_stages_PdS=2,
+            SdP_swapAB=True,
+            dKV_swapAB=False,
+            dQ_swapAB=False,
+            AtomLayoutMSdP=1,
+            AtomLayoutNdKV=2,
+            AtomLayoutMdQ=2,
         )
     elif head_dim <= 96:
         # C++ FA3: 64, 128, 96, dQ_swapAB=False
         return BwdConfig(
-            m_block_size=64, n_block_size=128,
-            num_stages_Q=2, num_stages_dO=2, num_stages_PdS=2,
-            SdP_swapAB=True, dKV_swapAB=False, dQ_swapAB=False,
-            AtomLayoutMSdP=1, AtomLayoutNdKV=2, AtomLayoutMdQ=1,
+            m_block_size=64,
+            n_block_size=128,
+            num_stages_Q=2,
+            num_stages_dO=2,
+            num_stages_PdS=2,
+            SdP_swapAB=True,
+            dKV_swapAB=False,
+            dQ_swapAB=False,
+            AtomLayoutMSdP=1,
+            AtomLayoutNdKV=2,
+            AtomLayoutMdQ=1,
             dQ_single_wg=True,
         )
     elif head_dim <= 128:
@@ -199,36 +229,62 @@ def _tile_size_bwd_sm90(head_dim, head_dim_v, causal, local, sparse_block_size_q
         return BwdConfig(
             m_block_size=m_block_size,
             n_block_size=128,
-            num_stages_Q=2, num_stages_dO=2, num_stages_PdS=2,
-            SdP_swapAB=True, dKV_swapAB=False,
+            num_stages_Q=2,
+            num_stages_dO=2,
+            num_stages_PdS=2,
+            SdP_swapAB=True,
+            dKV_swapAB=False,
             dQ_swapAB=m_block_size % 64 != 0,
-            AtomLayoutMSdP=1, AtomLayoutNdKV=2, AtomLayoutMdQ=1,
+            AtomLayoutMSdP=1,
+            AtomLayoutNdKV=2,
+            AtomLayoutMdQ=1,
         )
     elif head_dim <= 192:
         hdimv128 = head_dim_v <= 128
         if hdimv128:
             return BwdConfig(
-                m_block_size=64, n_block_size=96,
-                num_stages_Q=2, num_stages_dO=2, num_stages_PdS=1,
-                SdP_swapAB=False, dKV_swapAB=True, dQ_swapAB=False,
-                AtomLayoutMSdP=1, AtomLayoutNdKV=2, AtomLayoutMdQ=1,
+                m_block_size=64,
+                n_block_size=96,
+                num_stages_Q=2,
+                num_stages_dO=2,
+                num_stages_PdS=1,
+                SdP_swapAB=False,
+                dKV_swapAB=True,
+                dQ_swapAB=False,
+                AtomLayoutMSdP=1,
+                AtomLayoutNdKV=2,
+                AtomLayoutMdQ=1,
                 num_wg=2,
             )
         else:
             return BwdConfig(
-                m_block_size=64, n_block_size=96,
-                num_stages_Q=2, num_stages_dO=1, num_stages_PdS=1,
-                SdP_swapAB=False, dKV_swapAB=True, dQ_swapAB=False,
-                AtomLayoutMSdP=1, AtomLayoutNdKV=2, AtomLayoutMdQ=1,
+                m_block_size=64,
+                n_block_size=96,
+                num_stages_Q=2,
+                num_stages_dO=1,
+                num_stages_PdS=1,
+                SdP_swapAB=False,
+                dKV_swapAB=True,
+                dQ_swapAB=False,
+                AtomLayoutMSdP=1,
+                AtomLayoutNdKV=2,
+                AtomLayoutMdQ=1,
                 num_wg=2,
             )
     else:
         # hdim 256
         return BwdConfig(
-            m_block_size=64, n_block_size=64,
-            num_stages_Q=1, num_stages_dO=1, num_stages_PdS=1,
-            SdP_swapAB=False, dKV_swapAB=False, dQ_swapAB=False,
-            AtomLayoutMSdP=1, AtomLayoutNdKV=1, AtomLayoutMdQ=1,
+            m_block_size=64,
+            n_block_size=64,
+            num_stages_Q=1,
+            num_stages_dO=1,
+            num_stages_PdS=1,
+            SdP_swapAB=False,
+            dKV_swapAB=False,
+            dQ_swapAB=False,
+            AtomLayoutMSdP=1,
+            AtomLayoutNdKV=1,
+            AtomLayoutMdQ=1,
         )
 
 
@@ -240,8 +296,9 @@ def _validate_tensor(t, name, expected_shape, expected_dtype, expected_device):
     assert t.shape == expected_shape, f"{name} shape {t.shape} != expected {expected_shape}"
     assert t.dtype == expected_dtype, f"{name} dtype {t.dtype} != expected {expected_dtype}"
     assert t.device == expected_device, f"{name} device {t.device} != expected {expected_device}"
-    if not is_fake_mode():
+    if not is_compile_only():
         assert t.is_cuda, f"{name} must be on CUDA"
+
 
 torch2cute_dtype_map = {
     torch.float16: cutlass.Float16,
@@ -271,7 +328,11 @@ def _resolve_causal_local_window(causal, window_size_left, window_size_right, ma
         return False, False, window_size_left, window_size_right
     if causal:
         window_size_right = 0
-    if window_size_left is not None and window_size_right is not None and window_size_left + window_size_right < 0:
+    if (
+        window_size_left is not None
+        and window_size_right is not None
+        and window_size_left + window_size_right < 0
+    ):
         window_size_left = None
         window_size_right = None
     if window_size_left is not None or window_size_right is not None:
@@ -283,6 +344,7 @@ def _resolve_causal_local_window(causal, window_size_left, window_size_right, ma
     else:
         local = False
     return causal, local, window_size_left, window_size_right
+
 
 def _flash_attn_fwd(
     q: torch.Tensor,
@@ -340,7 +402,9 @@ def _flash_attn_fwd(
         aux_tensors: Some score_mods will want to read from global aux_tensors. This is how we thread them through to the inner kernel.
     """
     q, k, v = [maybe_contiguous(t) for t in (q, k, v)]
-    q_descale, k_descale, v_descale = [maybe_contiguous(t) for t in (q_descale, k_descale, v_descale)]
+    q_descale, k_descale, v_descale = [
+        maybe_contiguous(t) for t in (q_descale, k_descale, v_descale)
+    ]
     num_head, head_dim = q.shape[-2:]
     if cu_seqlens_q is None:
         batch_size, seqlen_q = q.shape[:2]
@@ -372,37 +436,40 @@ def _flash_attn_fwd(
     else:
         assert k.shape == (seqlen_k, num_head_kv, head_dim)
         assert v.shape == (seqlen_k, num_head_kv, head_dim_v)
-        assert cu_seqlens_k.shape == (batch_size + 1,), (
-            "cu_seqlens_k must have shape (batch_size + 1,)"
-        )
+        assert cu_seqlens_k.shape == (
+            batch_size + 1,
+        ), "cu_seqlens_k must have shape (batch_size + 1,)"
 
     if cu_seqlens_q is not None:
-        assert cu_seqlens_q.shape == (batch_size + 1,), (
-            "cu_seqlens_q must have shape (batch_size + 1,)"
-        )
-    assert seqused_q is None or seqused_q.shape == (batch_size,), (
-        "seqused_q must have shape (batch_size,)"
-    )
-    assert seqused_k is None or seqused_k.shape == (batch_size,), (
-        "seqused_k must have shape (batch_size,)"
-    )
-    assert q.dtype in [torch.float16, torch.bfloat16, torch.float8_e4m3fn, torch.float8_e5m2], (
-        "inputs must be float16, bfloat16, fp8 e4m3fn, or fp8 e5m2"
-    )
+        assert cu_seqlens_q.shape == (
+            batch_size + 1,
+        ), "cu_seqlens_q must have shape (batch_size + 1,)"
+    assert seqused_q is None or seqused_q.shape == (
+        batch_size,
+    ), "seqused_q must have shape (batch_size,)"
+    assert seqused_k is None or seqused_k.shape == (
+        batch_size,
+    ), "seqused_k must have shape (batch_size,)"
+    assert q.dtype in [
+        torch.float16,
+        torch.bfloat16,
+        torch.float8_e4m3fn,
+        torch.float8_e5m2,
+    ], "inputs must be float16, bfloat16, fp8 e4m3fn, or fp8 e5m2"
     assert q.dtype == k.dtype == v.dtype, "inputs must have the same dtype"
     for t in [cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k]:
         if t is not None:
-            assert t.dtype == torch.int32, (
-                "cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k must be int32"
-            )
-            assert t.stride(0) == 1, (
-                "cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k must be contiguous"
-            )
+            assert (
+                t.dtype == torch.int32
+            ), "cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k must be int32"
+            assert (
+                t.stride(0) == 1
+            ), "cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k must be contiguous"
     if learnable_sink is not None:
         assert learnable_sink.shape == (num_head,)
         assert learnable_sink.dtype == torch.bfloat16, "learnable_sink must be bfloat16"
 
-    if not is_fake_mode():
+    if not is_compile_only():
         assert all(
             t is None or t.is_cuda
             for t in (
@@ -425,7 +492,13 @@ def _flash_attn_fwd(
             )
         ), "inputs must be on CUDA device"
     arch = _get_device_arch() if _arch is None else _arch
-    assert arch // 10 in [8, 9, 10, 11, 12], "Unsupported compute capability. Supported: 8.x, 9.x, 10.x, 11.x, 12.x"
+    assert arch // 10 in [
+        8,
+        9,
+        10,
+        11,
+        12,
+    ], "Unsupported compute capability. Supported: 8.x, 9.x, 10.x, 11.x, 12.x"
     if chunk_size is not None and arch // 10 not in [9, 10, 11]:
         raise NotImplementedError("chunk attention is only supported on SM90/SM100/SM110")
     assert num_head % num_head_kv == 0, "num_head must be divisible by num_head_kv"
@@ -433,7 +506,9 @@ def _flash_attn_fwd(
     if arch // 10 not in [8, 12]:
         _validate_head_dims(head_dim, head_dim_v, arch // 10, alignment)
     if softmax_scale is None:
-        softmax_scale = 1.0 / math.sqrt(head_dim) if qv is None else 1.0 / math.sqrt(head_dim + head_dim_v)
+        softmax_scale = (
+            1.0 / math.sqrt(head_dim) if qv is None else 1.0 / math.sqrt(head_dim + head_dim_v)
+        )
     if softcap == 0.0:
         softcap = None
     qhead_per_kvhead = num_head // num_head_kv
@@ -454,7 +529,9 @@ def _flash_attn_fwd(
             *q_batch_seqlen_shape, num_head, head_dim_v, dtype=out_torch_dtype, device=device
         )
     else:
-        _validate_tensor(out, "out", (*q_batch_seqlen_shape, num_head, head_dim_v), out_torch_dtype, device)
+        _validate_tensor(
+            out, "out", (*q_batch_seqlen_shape, num_head, head_dim_v), out_torch_dtype, device
+        )
 
     if lse is None:
         lse = (
@@ -472,17 +549,23 @@ def _flash_attn_fwd(
         return out, lse
 
     if is_fp8:
-        for t, name in ((q_descale, "q_descale"), (k_descale, "k_descale"), (v_descale, "v_descale")):
+        for t, name in (
+            (q_descale, "q_descale"),
+            (k_descale, "k_descale"),
+            (v_descale, "v_descale"),
+        ):
             if t is not None:
                 _validate_tensor(t, name, (batch_size, num_head_kv), torch.float32, device)
     else:
-        assert q_descale is None and k_descale is None and v_descale is None, (
-            "q_descale/k_descale/v_descale are only supported for FP8 inputs"
-        )
+        assert (
+            q_descale is None and k_descale is None and v_descale is None
+        ), "q_descale/k_descale/v_descale are only supported for FP8 inputs"
 
     dtype = torch2cute_dtype_map[q.dtype]
     if is_fp8:
-        assert arch // 10 == 10, "FP8 is only supported on SM100 (compute capability 10.x) for FA4 CuTe."
+        assert (
+            arch // 10 == 10
+        ), "FP8 is only supported on SM100 (compute capability 10.x) for FA4 CuTe."
     use_block_sparsity = block_sparse_tensors is not None
 
     causal, local, window_size_left, window_size_right = _resolve_causal_local_window(
@@ -512,7 +595,9 @@ def _flash_attn_fwd(
             fwd_cfg = FwdConfig(128, 64, True, True)  # SM80, should tune
         elif arch // 10 == 9:
             sparse_q = get_sparse_q_block_size(block_sparse_tensors, seqlen_q)
-            fwd_cfg = _tile_size_fwd_sm90(head_dim, head_dim_v, causal, local, sparse_block_size_q=sparse_q)
+            fwd_cfg = _tile_size_fwd_sm90(
+                head_dim, head_dim_v, causal, local, sparse_block_size_q=sparse_q
+            )
     else:
         fwd_cfg = FwdConfig(tile_mn[0], tile_mn[1], fwd_cfg.mma_pv_is_rs, fwd_cfg.intra_wg_overlap)
     tile_m, tile_n = fwd_cfg.m_block_size, fwd_cfg.n_block_size
@@ -550,11 +635,26 @@ def _flash_attn_fwd(
         q_stage = 1
 
     m_block_size_effective = q_stage * tile_m
-    seqlen_k_loaded = max_seqlen_k if not local else max(0, min(max_seqlen_k, (window_size_right or max_seqlen_k) + (window_size_left or max_seqlen_k) + 1 + tile_m))
+    seqlen_k_loaded = (
+        max_seqlen_k
+        if not local
+        else max(
+            0,
+            min(
+                max_seqlen_k,
+                (window_size_right or max_seqlen_k)
+                + (window_size_left or max_seqlen_k)
+                + 1
+                + tile_m,
+            ),
+        )
+    )
     num_m_blocks = (seqlen_q_packgqa + m_block_size_effective - 1) // m_block_size_effective
     total_mblocks = batch_size * num_head_kv * num_m_blocks
     num_n_blocks = (seqlen_k_loaded + tile_n - 1) // tile_n
-    num_SMs = 132 if is_fake_mode() else torch.cuda.get_device_properties(device).multi_processor_count
+    num_SMs = (
+        132 if is_compile_only() else torch.cuda.get_device_properties(device).multi_processor_count
+    )
     original_num_splits = (
         num_splits_heuristic(total_mblocks, num_SMs, num_n_blocks, 128)
         if num_splits < 1
@@ -583,7 +683,14 @@ def _flash_attn_fwd(
 
     is_split_kv = num_splits > 1
     if is_split_kv:
-        out_partial = torch.empty(num_splits, *q_batch_seqlen_shape, num_head, head_dim_v, dtype=torch.float32, device=device)
+        out_partial = torch.empty(
+            num_splits,
+            *q_batch_seqlen_shape,
+            num_head,
+            head_dim_v,
+            dtype=torch.float32,
+            device=device,
+        )
         lse_partial = torch.empty(num_splits, *lse_shape, dtype=torch.float32, device=device)
 
     use_2cta_static_conditions = (
@@ -619,7 +726,9 @@ def _flash_attn_fwd(
         score_mod = utils.create_softcap_scoremod(softcap)
     elif score_mod is not None:
         if arch // 10 == 8:
-            raise NotImplementedError("Custom user-provided score_mod is not supported on SM8x architectures.")
+            raise NotImplementedError(
+                "Custom user-provided score_mod is not supported on SM8x architectures."
+            )
 
     # hash score and mask mods for compile cache
     score_mod_hash = utils.hash_callable(score_mod) if score_mod is not None else False
@@ -664,7 +773,9 @@ def _flash_attn_fwd(
     q_subtile_factor = None
     if block_sparse_tensors is not None:
         if seqlen_q is None:
-            raise ValueError("Block sparsity requires fixed-length sequences (seqlen_q must be known).")
+            raise ValueError(
+                "Block sparsity requires fixed-length sequences (seqlen_q must be known)."
+            )
         (
             normalized_block_sparse_tensors,
             block_sparse_broadcast_pattern,
@@ -697,12 +808,14 @@ def _flash_attn_fwd(
         assert arch // 10 in [10, 11], "only support Blackwell arch with qv"
         assert qv.shape[:-1] == q.shape[:-1]
         assert qv.shape[-1] == head_dim_v
-        assert head_dim == 64 and head_dim_v == 512, "only support MLA weight absorbed shape with qv"
+        assert (
+            head_dim == 64 and head_dim_v == 512
+        ), "only support MLA weight absorbed shape with qv"
         assert not local, "local not yet supported with qv"
         assert page_table is None, "page table not yet supported with qv"
-        assert q_descale is None and k_descale is None and v_descale is None, (
-            "q_descale/k_descale/v_descale are not yet supported with qv"
-        )
+        assert (
+            q_descale is None and k_descale is None and v_descale is None
+        ), "q_descale/k_descale/v_descale are not yet supported with qv"
 
         assert not is_split_kv, "split kv not supported with qv"
         assert learnable_sink is None
@@ -774,7 +887,7 @@ def _flash_attn_fwd(
         gather_kv_length,
         sparse_kv,
         disable_sparse_kv_bitmask,
-        fa_logging.get_fa_log_level(),
+        fa_logging.get_fa_device_log_level(),
     )
 
     if compile_key not in _flash_attn_fwd.compile_cache:
@@ -788,9 +901,7 @@ def _flash_attn_fwd(
             bi_attn_ends_tensor,
             bi_attn_begins_tensor,
         ) = [
-            to_cute_tensor(t, assumed_align=4, leading_dim=0)
-            if t is not None
-            else None
+            to_cute_tensor(t, assumed_align=4, leading_dim=0) if t is not None else None
             for t in (
                 cu_seqlens_q,
                 cu_seqlens_k,
@@ -859,7 +970,9 @@ def _flash_attn_fwd(
             cute_aux_tensors = [to_cute_aux_tensor(buf) for buf in aux_tensors]
 
         qv_tensor = to_cute_tensor(qv) if qv is not None else None
-        gather_kv_indices_tensor = to_cute_tensor(gather_kv_indices) if gather_kv_indices is not None else None
+        gather_kv_indices_tensor = (
+            to_cute_tensor(gather_kv_indices) if gather_kv_indices is not None else None
+        )
 
         if arch // 10 == 8:
             assert page_table is None, "paged KV not supported on SM 8.0"
@@ -921,14 +1034,21 @@ def _flash_attn_fwd(
             else:
                 if use_dedicated_hd256_kernel:
                     # hd=256 2CTA forward: check for currently unsupported features
-                    assert softcap is None, "SM100 forward with head_dim=256 does not support softcap"
-                    assert chunk_size is None, "SM100 forward with head_dim=256 does not support chunk attention"
-                    assert not use_block_sparsity, \
-                        "SM100 forward with head_dim=256 does not support block sparsity"
-                    assert learnable_sink is None, \
-                        "SM100 forward with head_dim=256 does not support learnable_sink"
-                    assert seqused_q is None and seqused_k is None, \
-                        "SM100 forward with head_dim=256 does not support seqused_q/seqused_k"
+                    assert (
+                        softcap is None
+                    ), "SM100 forward with head_dim=256 does not support softcap"
+                    assert (
+                        chunk_size is None
+                    ), "SM100 forward with head_dim=256 does not support chunk attention"
+                    assert (
+                        not use_block_sparsity
+                    ), "SM100 forward with head_dim=256 does not support block sparsity"
+                    assert (
+                        learnable_sink is None
+                    ), "SM100 forward with head_dim=256 does not support learnable_sink"
+                    assert (
+                        seqused_q is None and seqused_k is None
+                    ), "SM100 forward with head_dim=256 does not support seqused_q/seqused_k"
                     if page_table is not None:
                         assert max_seqlen_k % page_size == 0, (
                             f"SM100 hd256 2CTA paged KV requires max_seqlen_k divisible by "
@@ -967,10 +1087,10 @@ def _flash_attn_fwd(
                     n_block_size=tile_n,
                     q_stage=q_stage,
                     is_persistent=not causal
-                        and not local
-                        and cu_seqlens_q is None
-                        and seqused_q is None
-                        and not is_split_kv,
+                    and not local
+                    and cu_seqlens_q is None
+                    and seqused_q is None
+                    and not is_split_kv,
                     score_mod=score_mod,
                     mask_mod=mask_mod,
                     has_aux_tensors=aux_tensors is not None,
@@ -1057,9 +1177,11 @@ def _flash_attn_fwd(
             if arch // 10 in [9, 10, 11]:
                 compile_args.append(bi_attn_q_block_flags_tensor)
             compile_args.append(current_stream)
-            _flash_attn_fwd.compile_cache[compile_key] = cute.compile(*compile_args, options="--enable-tvm-ffi")
+            _flash_attn_fwd.compile_cache[compile_key] = cute.compile(
+                *compile_args, options="--enable-tvm-ffi"
+            )
 
-    if not is_fake_mode():
+    if not is_compile_only():
         q_call, k_call, v_call = q.detach(), k.detach(), v.detach()
         qv_call = qv.detach() if qv is not None else None
         if is_fp8:
@@ -1111,19 +1233,21 @@ def _flash_attn_fwd(
             ]
             if arch // 10 in [10, 11]:
                 call_args.append(descale_tensors)
-            call_args.extend([
-                (
-                    normalized_block_sparse_tensors.mask_block_cnt,
-                    normalized_block_sparse_tensors.mask_block_idx,
-                    normalized_block_sparse_tensors.full_block_cnt,
-                    normalized_block_sparse_tensors.full_block_idx,
-                    normalized_block_sparse_tensors.dq_write_order,
-                    normalized_block_sparse_tensors.dq_write_order_full,
-                )
-                if normalized_block_sparse_tensors is not None
-                else None,
-                aux_tensors,
-            ])
+            call_args.extend(
+                [
+                    (
+                        normalized_block_sparse_tensors.mask_block_cnt,
+                        normalized_block_sparse_tensors.mask_block_idx,
+                        normalized_block_sparse_tensors.full_block_cnt,
+                        normalized_block_sparse_tensors.full_block_idx,
+                        normalized_block_sparse_tensors.dq_write_order,
+                        normalized_block_sparse_tensors.dq_write_order_full,
+                    )
+                    if normalized_block_sparse_tensors is not None
+                    else None,
+                    aux_tensors,
+                ]
+            )
             if arch // 10 in [9, 10, 11]:
                 call_args.append(chunk_size)
                 call_args.append(bi_attn_ends)
@@ -1191,12 +1315,19 @@ def make_fake_bwd_tensors(dtype, has_gqa, varlen_q, varlen_k):
 
 
 def _compile_bwd_preprocess(
-    dtype, head_dim, head_dim_v, m_block_size, has_cuseqlens_q, has_seqused_q, has_dlse, has_dq_accum,
+    dtype,
+    head_dim,
+    head_dim_v,
+    m_block_size,
+    has_cuseqlens_q,
+    has_seqused_q,
+    has_dlse,
+    has_dq_accum,
     use_padded_offsets,
 ):
     """Compile bwd preprocess kernel using cute fake tensors (no real GPU tensors needed)."""
-    mQ, mK, mV, mO, mdO, mdQ, mdK, mdV, mLSE, mLSElog2, mPdPsum, mdQaccum, mdKaccum, mdVaccum = make_fake_bwd_tensors(
-        dtype, has_gqa=True, varlen_q=has_cuseqlens_q, varlen_k=False
+    mQ, mK, mV, mO, mdO, mdQ, mdK, mdV, mLSE, mLSElog2, mPdPsum, mdQaccum, mdKaccum, mdVaccum = (
+        make_fake_bwd_tensors(dtype, has_gqa=True, varlen_q=has_cuseqlens_q, varlen_k=False)
     )
     batch = mQ.shape[0] if not has_cuseqlens_q else cute.sym_int()
     batchp1 = cute.sym_int()
@@ -1208,27 +1339,53 @@ def _compile_bwd_preprocess(
         dtype, head_dim, head_dim_v, m_block_size, use_padded_offsets=use_padded_offsets
     )
     return cute.compile(
-        fa_bwd_pre, mO, mdO, mPdPsum, mLSE, mLSElog2, mdQaccum, mCuSeqlensQ, mSequsedQ, mdLSE,
+        fa_bwd_pre,
+        mO,
+        mdO,
+        mPdPsum,
+        mLSE,
+        mLSElog2,
+        mdQaccum,
+        mCuSeqlensQ,
+        mSequsedQ,
+        mdLSE,
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
         options="--enable-tvm-ffi",
     )
 
 
 def _bwd_preprocess(
-    out, dout, dpsum, lse, lse_log2, dq_accum,
-    cu_seqlens_q, seqused_q, dlse,
-    dtype, head_dim, head_dim_v, m_block_size,
+    out,
+    dout,
+    dpsum,
+    lse,
+    lse_log2,
+    dq_accum,
+    cu_seqlens_q,
+    seqused_q,
+    dlse,
+    dtype,
+    head_dim,
+    head_dim_v,
+    m_block_size,
     use_padded_offsets=True,
 ):
     """Backward preprocess: compute (o * dout).sum(dim=-1) - dLSE, lse * log2_e, and zero out dq_accum."""
     is_varlen = cu_seqlens_q is not None
     compile_key = (
-        dtype, head_dim, head_dim_v, m_block_size, is_varlen, seqused_q is not None, dlse is not None, dq_accum is not None,
+        dtype,
+        head_dim,
+        head_dim_v,
+        m_block_size,
+        is_varlen,
+        seqused_q is not None,
+        dlse is not None,
+        dq_accum is not None,
         use_padded_offsets,
     )
     if compile_key not in _bwd_preprocess.compile_cache:
         _bwd_preprocess.compile_cache[compile_key] = _compile_bwd_preprocess(*compile_key)
-    if not is_fake_mode():
+    if not is_compile_only():
         _bwd_preprocess.compile_cache[compile_key](
             out, dout, dpsum, lse, lse_log2, dq_accum, cu_seqlens_q, seqused_q, dlse
         )
@@ -1238,48 +1395,88 @@ _bwd_preprocess.compile_cache = get_jit_cache("bwd_pre")
 
 
 def _compile_bwd_postprocess(
-    dtype, hdim, block_size, num_threads, atom_layout, swap_ab,
-    has_cuseqlens_q, has_seqused_q,
-    use_2cta_instrs, cluster_size, arch,
+    dtype,
+    hdim,
+    block_size,
+    num_threads,
+    atom_layout,
+    swap_ab,
+    has_cuseqlens_q,
+    has_seqused_q,
+    use_2cta_instrs,
+    cluster_size,
+    arch,
 ):
     """Compile bwd postprocess kernel using cute fake tensors."""
-    mQ, mK, mV, mO, mdO, mdQ, mdK, mdV, mLSE, mLSElog2, mPdPsum, mdQaccum, mdKaccum, mdVaccum = make_fake_bwd_tensors(
-        dtype, has_gqa=True, varlen_q=has_cuseqlens_q, varlen_k=False
+    mQ, mK, mV, mO, mdO, mdQ, mdK, mdV, mLSE, mLSElog2, mPdPsum, mdQaccum, mdKaccum, mdVaccum = (
+        make_fake_bwd_tensors(dtype, has_gqa=True, varlen_q=has_cuseqlens_q, varlen_k=False)
     )
     batch = mQ.shape[0] if not has_cuseqlens_q else cute.sym_int()
     batchp1 = cute.sym_int()
     mCuSeqlensQ = fake_tensor(Int32, (batchp1,), divisibility=1) if has_cuseqlens_q else None
     mSeqUsedQ = fake_tensor(Int32, (batch,), divisibility=1) if has_seqused_q else None
     fa_bwd_post = FlashAttentionBackwardPostprocess(
-        dtype, hdim, arch, block_size, num_threads, atom_layout, swap_ab,
+        dtype,
+        hdim,
+        arch,
+        block_size,
+        num_threads,
+        atom_layout,
+        swap_ab,
         use_2cta_instrs=use_2cta_instrs,
         cluster_size=cluster_size,
     )
     return cute.compile(
-        fa_bwd_post, mdQaccum, mdQ, Float32(0.0), mCuSeqlensQ, mSeqUsedQ,
+        fa_bwd_post,
+        mdQaccum,
+        mdQ,
+        Float32(0.0),
+        mCuSeqlensQ,
+        mSeqUsedQ,
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
         options="--enable-tvm-ffi",
     )
 
 
 def _bwd_postprocess_convert(
-    accum, output, scale,
-    cu_seqlens, seqused,
-    arch, dtype, hdim, block_size, num_threads,
-    atom_layout, swap_ab,
-    use_2cta_instrs=False, cluster_size=1,
+    accum,
+    output,
+    scale,
+    cu_seqlens,
+    seqused,
+    arch,
+    dtype,
+    hdim,
+    block_size,
+    num_threads,
+    atom_layout,
+    swap_ab,
+    use_2cta_instrs=False,
+    cluster_size=1,
 ):
     """Backward postprocess: convert float32 accumulator to bf16/fp16 output."""
     compile_key = (
-        dtype, hdim, block_size, num_threads, atom_layout, swap_ab,
-        cu_seqlens is not None, seqused is not None,
-        use_2cta_instrs, cluster_size, arch,
+        dtype,
+        hdim,
+        block_size,
+        num_threads,
+        atom_layout,
+        swap_ab,
+        cu_seqlens is not None,
+        seqused is not None,
+        use_2cta_instrs,
+        cluster_size,
+        arch,
     )
     if compile_key not in _bwd_postprocess_convert.compile_cache:
         _bwd_postprocess_convert.compile_cache[compile_key] = _compile_bwd_postprocess(*compile_key)
-    if not is_fake_mode():
+    if not is_compile_only():
         _bwd_postprocess_convert.compile_cache[compile_key](
-            accum, output, scale, cu_seqlens, seqused,
+            accum,
+            output,
+            scale,
+            cu_seqlens,
+            seqused,
         )
 
 
@@ -1333,12 +1530,21 @@ def _flash_attn_bwd(
     dlse: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     arch = _get_device_arch()
-    assert arch // 10 in [9, 10, 11, 12], "Unsupported compute capability. Supported: 9.x, 10.x, 11.x, 12.x"
+    assert arch // 10 in [
+        9,
+        10,
+        11,
+        12,
+    ], "Unsupported compute capability. Supported: 9.x, 10.x, 11.x, 12.x"
     if chunk_size is not None and arch // 10 not in [9, 10, 11]:
         raise NotImplementedError("chunk attention backward is only supported on SM90/SM100/SM110")
     sparse_q = None
     if block_sparse_tensors is not None and arch // 10 == 9:
-        sparse_q = block_sparse_tensors.block_size[0] if block_sparse_tensors.block_size is not None else 128
+        sparse_q = (
+            block_sparse_tensors.block_size[0]
+            if block_sparse_tensors.block_size is not None
+            else 128
+        )
 
     num_head, head_dim = q.shape[-2:]
     head_dim_v = v.shape[-1]
@@ -1368,8 +1574,12 @@ def _flash_attn_bwd(
         cluster_size = 1
         use_2cta_instrs = False
         num_threads = 128
-        assert not (block_sparse_tensors is not None), "Block sparsity backward not supported on SM 12.0"
-        assert score_mod is None and score_mod_bwd is None, "score_mod backward not supported on SM 12.0"
+        assert not (
+            block_sparse_tensors is not None
+        ), "Block sparsity backward not supported on SM 12.0"
+        assert (
+            score_mod is None and score_mod_bwd is None
+        ), "score_mod backward not supported on SM 12.0"
         assert mask_mod is None, "mask_mod backward not supported on SM 12.0"
         assert deterministic is False, "deterministic backward not supported on SM 12.0"
     elif arch // 10 == 9:
@@ -1490,14 +1700,14 @@ def _flash_attn_bwd(
     else:
         assert k.shape == (total_k, num_head_kv, head_dim)
         assert v.shape == (total_k, num_head_kv, head_dim_v)
-        assert cu_seqlens_k.shape == (batch_size + 1,), (
-            "cu_seqlens_k must have shape (batch_size + 1,)"
-        )
+        assert cu_seqlens_k.shape == (
+            batch_size + 1,
+        ), "cu_seqlens_k must have shape (batch_size + 1,)"
 
     if cu_seqlens_q is not None:
-        assert cu_seqlens_q.shape == (batch_size + 1,), (
-            "cu_seqlens_q must have shape (batch_size + 1,)"
-        )
+        assert cu_seqlens_q.shape == (
+            batch_size + 1,
+        ), "cu_seqlens_q must have shape (batch_size + 1,)"
 
         assert out.shape == (total_q, num_head, head_dim_v)
         assert dout.shape == (total_q, num_head, head_dim_v)
@@ -1505,21 +1715,23 @@ def _flash_attn_bwd(
     else:
         assert out.shape == (batch_size, seqlen_q, num_head, head_dim_v)
         assert dout.shape == (batch_size, seqlen_q, num_head, head_dim_v)
-        assert lse.shape == (batch_size, num_head, seqlen_q), (
-            "lse must have shape (batch_size, num_head, seqlen_q)"
-        )
+        assert lse.shape == (
+            batch_size,
+            num_head,
+            seqlen_q,
+        ), "lse must have shape (batch_size, num_head, seqlen_q)"
 
     assert q.dtype in [torch.float16, torch.bfloat16], "inputs must be float16 or bfloat16"
-    assert q.dtype == k.dtype == v.dtype == out.dtype == dout.dtype, (
-        "inputs must have the same dtype"
-    )
+    assert (
+        q.dtype == k.dtype == v.dtype == out.dtype == dout.dtype
+    ), "inputs must have the same dtype"
     for t in [cu_seqlens_q, cu_seqlens_k]:
         if t is not None:
             assert t.dtype == torch.int32, "cu_seqlens_q, cu_seqlens_k must be int32"
     assert lse.dtype == torch.float32, "lse must be float32"
     if dlse is not None:
         dlse = maybe_contiguous(dlse)
-    if not is_fake_mode():
+    if not is_compile_only():
         assert all(
             t is None or t.is_cuda for t in (q, k, v, out, dout, lse, cu_seqlens_q, cu_seqlens_k)
         ), "inputs must be on CUDA device"
@@ -1536,18 +1748,20 @@ def _flash_attn_bwd(
     pack_gqa = False
 
     if softcap != 0.0:
-        assert score_mod is None and score_mod_bwd is None, (
-            "softcap and score_mod/score_mod_bwd cannot be used together"
-        )
+        assert (
+            score_mod is None and score_mod_bwd is None
+        ), "softcap and score_mod/score_mod_bwd cannot be used together"
         score_mod = utils.create_softcap_scoremod(softcap)
         score_mod_bwd = utils.create_softcap_scoremod_bwd(softcap)
     elif score_mod is not None:
         assert score_mod_bwd is not None, "score_mod_bwd is required when score_mod is provided"
-        assert cu_seqlens_q is None and cu_seqlens_k is None, (
-            "varlen + score_mod not supported in bwd yet"
-        )
+        assert (
+            cu_seqlens_q is None and cu_seqlens_k is None
+        ), "varlen + score_mod not supported in bwd yet"
         if arch // 10 == 8:
-            raise NotImplementedError("Custom user-provided score_mod is not supported on SM8x architectures.")
+            raise NotImplementedError(
+                "Custom user-provided score_mod is not supported on SM8x architectures."
+            )
 
     device = q.device
     out_torch_dtype = q.dtype
@@ -1595,7 +1809,10 @@ def _flash_attn_bwd(
             None
             if use_dedicated_hd256_kernel
             else torch.empty(
-                num_head, total_q_rounded_padded * head_dim_rounded, dtype=torch.float32, device=device
+                num_head,
+                total_q_rounded_padded * head_dim_rounded,
+                dtype=torch.float32,
+                device=device,
             )
         )
         dpsum = torch.empty(num_head, total_q_rounded_padded, dtype=torch.float32, device=device)
@@ -1626,7 +1843,9 @@ def _flash_attn_bwd(
         else:
             cluster_tile_n = cluster_size * n_block_size
             total_k_rounded_padded = (
-                (total_k + cu_seqlens_k.shape[0] * cluster_tile_n - 1) // cluster_tile_n * cluster_tile_n
+                (total_k + cu_seqlens_k.shape[0] * cluster_tile_n - 1)
+                // cluster_tile_n
+                * cluster_tile_n
             )
             dk_accum = torch.zeros(
                 num_head_kv,
@@ -1645,13 +1864,34 @@ def _flash_attn_bwd(
     current_stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
 
     if deterministic:
-        dQ_semaphore = torch.zeros(batch_size, num_head, seqlen_q_rounded // m_block_size + 1, cluster_size, dtype=torch.int32, device=device)
+        dQ_semaphore = torch.zeros(
+            batch_size,
+            num_head,
+            seqlen_q_rounded // m_block_size + 1,
+            cluster_size,
+            dtype=torch.int32,
+            device=device,
+        )
     else:
         dQ_semaphore = None
 
     if deterministic and qhead_per_kvhead > 1:
-        dK_semaphore = torch.zeros(batch_size, num_head_kv, seqlen_k_rounded // n_block_size, 2, dtype=torch.int32, device=device)
-        dV_semaphore = torch.zeros(batch_size, num_head_kv, seqlen_k_rounded // n_block_size, 2, dtype=torch.int32, device=device)
+        dK_semaphore = torch.zeros(
+            batch_size,
+            num_head_kv,
+            seqlen_k_rounded // n_block_size,
+            2,
+            dtype=torch.int32,
+            device=device,
+        )
+        dV_semaphore = torch.zeros(
+            batch_size,
+            num_head_kv,
+            seqlen_k_rounded // n_block_size,
+            2,
+            dtype=torch.int32,
+            device=device,
+        )
     else:
         dK_semaphore = None
         dV_semaphore = None
@@ -1659,9 +1899,19 @@ def _flash_attn_bwd(
     # Preprocess kernel: compute (o * dout).sum(dim=-1) - dLSE, lse * log2_e, and zero out dq_accum.
     # For hd=256 dedicated path, dq_accum is None so preprocess only fills dpsum/lse_log2.
     _bwd_preprocess(
-        out, dout, dpsum, lse, lse_log2, dq_accum,
-        cu_seqlens_q, seqused_q, dlse,
-        dtype, head_dim, head_dim_v, m_block_size,
+        out,
+        dout,
+        dpsum,
+        lse,
+        lse_log2,
+        dq_accum,
+        cu_seqlens_q,
+        seqused_q,
+        dlse,
+        dtype,
+        head_dim,
+        head_dim_v,
+        m_block_size,
         use_padded_offsets=use_dedicated_hd256_kernel,
     )
     # num_threads: SM90 derives from BwdConfig.num_wg, SM120 is set to 128 above,
@@ -1676,7 +1926,9 @@ def _flash_attn_bwd(
     num_aux_tensors = len(aux_tensors) if aux_tensors else 0
     cute_aux_tensors = None
     if aux_tensors is not None:
-        cute_aux_tensors = [to_cute_tensor(buf, assumed_align=None, fully_dynamic=True) for buf in aux_tensors]
+        cute_aux_tensors = [
+            to_cute_tensor(buf, assumed_align=None, fully_dynamic=True) for buf in aux_tensors
+        ]
 
     block_sparse_broadcast_pattern = None
     normalized_block_sparse_tensors = None
@@ -1819,10 +2071,16 @@ def _flash_attn_bwd(
         lse_log2_tensor, dpsum_tensor = [to_cute_tensor(t) for t in (lse_log2, dpsum)]
         dq_accum_tensor = to_cute_tensor(dq_accum) if dq_accum is not None else None
         if dKV_postprocess:
-            dk_accum_tensor, dv_accum_tensor = [
-                to_cute_tensor(t) for t in (dk_accum, dv_accum)
-            ]
-        cu_seqlens_q_tensor, cu_seqlens_k_tensor, seqused_q_tensor, seqused_k_tensor, chunk_size_tensor, bi_attn_ends_tensor, bi_attn_begins_tensor = [
+            dk_accum_tensor, dv_accum_tensor = [to_cute_tensor(t) for t in (dk_accum, dv_accum)]
+        (
+            cu_seqlens_q_tensor,
+            cu_seqlens_k_tensor,
+            seqused_q_tensor,
+            seqused_k_tensor,
+            chunk_size_tensor,
+            bi_attn_ends_tensor,
+            bi_attn_begins_tensor,
+        ) = [
             to_cute_tensor(t, assumed_align=4) if t is not None else None
             for t in (
                 cu_seqlens_q,
@@ -1840,12 +2098,17 @@ def _flash_attn_bwd(
             else None
         )
         dQ_semaphore_tensor, dK_semaphore_tensor, dV_semaphore_tensor = [
-            utils.convert_from_dlpack_leading_static(t.detach(), leading_dim=3, alignment=4, stride_order=t.dim_order())
-            if t is not None else None
+            utils.convert_from_dlpack_leading_static(
+                t.detach(), leading_dim=3, alignment=4, stride_order=t.dim_order()
+            )
+            if t is not None
+            else None
             for t in (dQ_semaphore, dK_semaphore, dV_semaphore)
         ]
         if arch // 10 in [8, 12]:
-            flash_bwd_obj_cls = FlashAttentionBackwardSm120 if arch // 10 == 12 else FlashAttentionBackwardSm80
+            flash_bwd_obj_cls = (
+                FlashAttentionBackwardSm120 if arch // 10 == 12 else FlashAttentionBackwardSm80
+            )
             fa_bwd_obj = flash_bwd_obj_cls(
                 dtype,
                 head_dim,
@@ -1900,14 +2163,16 @@ def _flash_attn_bwd(
         else:
             if use_dedicated_hd256_kernel:
                 assert softcap == 0.0, "SM100 backward with head_dim=256 does not support softcap"
-                assert chunk_size is None, \
-                    "SM100 backward with head_dim=256 does not support chunk attention"
-                assert block_sparse_tensors is None, \
-                    "SM100 backward with head_dim=256 does not support block sparsity"
-                assert dlse is None, \
-                    "SM100 backward with head_dim=256 does not support dlse"
-                assert seqused_q is None and seqused_k is None, \
-                    "SM100 backward with head_dim=256 does not support seqused_q/seqused_k"
+                assert (
+                    chunk_size is None
+                ), "SM100 backward with head_dim=256 does not support chunk attention"
+                assert (
+                    block_sparse_tensors is None
+                ), "SM100 backward with head_dim=256 does not support block sparsity"
+                assert dlse is None, "SM100 backward with head_dim=256 does not support dlse"
+                assert (
+                    seqused_q is None and seqused_k is None
+                ), "SM100 backward with head_dim=256 does not support seqused_q/seqused_k"
 
                 dq_tile_mn = (128, 128)
                 dkdv_tile_mn = (128, 64)
@@ -1993,7 +2258,7 @@ def _flash_attn_bwd(
             *compile_args,
             options="--enable-tvm-ffi",
         )
-    if not is_fake_mode():
+    if not is_compile_only():
         dq_accum = dq if use_dedicated_hd256_kernel else dq_accum
         call_args = [
             q.detach(),
@@ -2046,28 +2311,53 @@ def _flash_attn_bwd(
             num_threads_post_dKV = 128
 
         _bwd_postprocess_convert(
-            dq_accum, dq, softmax_scale,
-            cu_seqlens_q, seqused_q,
-            arch, dtype, head_dim, m_block_size, num_threads_post_dQ,
-            AtomLayoutMdQ, dQ_swapAB,
-            use_2cta_instrs=use_2cta_instrs, cluster_size=1,
+            dq_accum,
+            dq,
+            softmax_scale,
+            cu_seqlens_q,
+            seqused_q,
+            arch,
+            dtype,
+            head_dim,
+            m_block_size,
+            num_threads_post_dQ,
+            AtomLayoutMdQ,
+            dQ_swapAB,
+            use_2cta_instrs=use_2cta_instrs,
+            cluster_size=1,
         )
 
         if dKV_postprocess:
             # Postprocess: convert dk_accum from float32 to dk in bf16/fp16
             _bwd_postprocess_convert(
-                dk_accum, dk, softmax_scale,
-                cu_seqlens_k, seqused_k,
-                arch, dtype, head_dim, n_block_size, num_threads_post_dKV,
-                AtomLayoutNdKV, dKV_swapAB,
+                dk_accum,
+                dk,
+                softmax_scale,
+                cu_seqlens_k,
+                seqused_k,
+                arch,
+                dtype,
+                head_dim,
+                n_block_size,
+                num_threads_post_dKV,
+                AtomLayoutNdKV,
+                dKV_swapAB,
                 cluster_size=cluster_size,
             )
             # Postprocess: convert dv_accum from float32 to dv in bf16/fp16
             _bwd_postprocess_convert(
-                dv_accum, dv, 1.0,
-                cu_seqlens_k, seqused_k,
-                arch, dtype, head_dim_v, n_block_size, num_threads_post_dKV,
-                AtomLayoutNdKV, dKV_swapAB,
+                dv_accum,
+                dv,
+                1.0,
+                cu_seqlens_k,
+                seqused_k,
+                arch,
+                dtype,
+                head_dim_v,
+                n_block_size,
+                num_threads_post_dKV,
+                AtomLayoutNdKV,
+                dKV_swapAB,
                 cluster_size=cluster_size,
             )
 
@@ -2438,8 +2728,16 @@ def flash_attn_varlen_func(
 
 
 def _compile_fwd_combine(
-    dtype, dtype_partial, head_dim, tile_m, k_block_size, log_max_splits,
-    has_cu_seqlens, has_seqused, has_lse, has_varlen_batch_idx,
+    dtype,
+    dtype_partial,
+    head_dim,
+    tile_m,
+    k_block_size,
+    log_max_splits,
+    has_cu_seqlens,
+    has_seqused,
+    has_lse,
+    has_varlen_batch_idx,
 ):
     """Compile fwd combine kernel using cute fake tensors (no real GPU tensors needed)."""
     sym = cute.sym_int
@@ -2454,7 +2752,12 @@ def _compile_fwd_combine(
         log_max_splits=log_max_splits,
     )
     if not fa_combine.can_implement(
-        dtype, dtype_partial, head_dim, tile_m, k_block_size, log_max_splits,
+        dtype,
+        dtype_partial,
+        head_dim,
+        tile_m,
+        k_block_size,
+        log_max_splits,
         num_threads=256,
     ):
         raise RuntimeError(
@@ -2464,17 +2767,33 @@ def _compile_fwd_combine(
     if has_cu_seqlens:
         # Varlen: (num_splits, total_q, nheads, headdim)
         num_splits, total_q, nheads = sym(), sym(), sym()
-        mO_partial = fake_tensor(dtype_partial, (num_splits, total_q, nheads, head_dim), divisibility=div)
-        mLSE_partial = fake_tensor(Float32, (num_splits, total_q, nheads), divisibility=1, leading_dim=1)
+        mO_partial = fake_tensor(
+            dtype_partial, (num_splits, total_q, nheads, head_dim), divisibility=div
+        )
+        mLSE_partial = fake_tensor(
+            Float32, (num_splits, total_q, nheads), divisibility=1, leading_dim=1
+        )
         mO = fake_tensor(dtype, (total_q, nheads, head_dim), divisibility=div)
-        mLSE = fake_tensor(Float32, (total_q, nheads), divisibility=1, leading_dim=0) if has_lse else None
+        mLSE = (
+            fake_tensor(Float32, (total_q, nheads), divisibility=1, leading_dim=0)
+            if has_lse
+            else None
+        )
     else:
         # Batched: (num_splits, batch, seqlen, nheads, headdim)
         num_splits, batch, seqlen, nheads = sym(), sym(), sym(), sym()
-        mO_partial = fake_tensor(dtype_partial, (num_splits, batch, seqlen, nheads, head_dim), divisibility=div)
-        mLSE_partial = fake_tensor(Float32, (num_splits, batch, seqlen, nheads), divisibility=1, leading_dim=2)
+        mO_partial = fake_tensor(
+            dtype_partial, (num_splits, batch, seqlen, nheads, head_dim), divisibility=div
+        )
+        mLSE_partial = fake_tensor(
+            Float32, (num_splits, batch, seqlen, nheads), divisibility=1, leading_dim=2
+        )
         mO = fake_tensor(dtype, (batch, seqlen, nheads, head_dim), divisibility=div)
-        mLSE = fake_tensor(Float32, (batch, seqlen, nheads), divisibility=1, leading_dim=1) if has_lse else None
+        mLSE = (
+            fake_tensor(Float32, (batch, seqlen, nheads), divisibility=1, leading_dim=1)
+            if has_lse
+            else None
+        )
         batch = mO_partial.shape[1]
 
     batch_for_1d = batch if not has_cu_seqlens else sym()
@@ -2482,13 +2801,22 @@ def _compile_fwd_combine(
     mCuSeqlens = fake_tensor(Int32, (batchp1,), divisibility=1) if has_cu_seqlens else None
     mSeqused = fake_tensor(Int32, (batch_for_1d,), divisibility=1) if has_seqused else None
     mNumSplitsDynamic = None  # Not parametrized in compile_key
-    mVarlenBatchIdx = fake_tensor(Int32, (batch_for_1d,), divisibility=1) if has_varlen_batch_idx else None
+    mVarlenBatchIdx = (
+        fake_tensor(Int32, (batch_for_1d,), divisibility=1) if has_varlen_batch_idx else None
+    )
     mSemaphore = None  # Not parametrized in compile_key
 
     return cute.compile(
         fa_combine,
-        mO_partial, mLSE_partial, mO, mLSE,
-        mCuSeqlens, mSeqused, mNumSplitsDynamic, mVarlenBatchIdx, mSemaphore,
+        mO_partial,
+        mLSE_partial,
+        mO,
+        mLSE,
+        mCuSeqlens,
+        mSeqused,
+        mNumSplitsDynamic,
+        mVarlenBatchIdx,
+        mSemaphore,
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
         options="--enable-tvm-ffi",
     )
@@ -2519,13 +2847,15 @@ def flash_chunk_attn_varlen_func(
     return_lse: bool = False,
 ):
     # chunk size must be <= block size
-    assert chunk_size is not None and chunk_size.device == q.device, "Chunk attention requires chunk_size on the same device as q"
+    assert (
+        chunk_size is not None and chunk_size.device == q.device
+    ), "Chunk attention requires chunk_size on the same device as q"
     assert chunk_size.dtype == torch.int32, "chunk_size must be int32"
     assert cu_seqlens_q is not None, "Chunk attention requires cu_seqlens_q"
     assert cu_seqlens_k is not None, "Chunk attention requires cu_seqlens_k"
     assert len(cu_seqlens_q) - 1 == len(chunk_size), "Chunk size must match number of sequences"
     assert causal, "Chunk attention only supports causal mode"
-    
+
     if -1 in window_size:
         window_size = tuple(None if w == -1 else w for w in window_size)
 
@@ -2611,97 +2941,114 @@ def flash_chunk_bidir_attn_varlen_func(
     assert causal, "Only supports causal mode"
     arch = _get_device_arch()
     if arch // 10 not in [9, 10, 11]:
-        raise NotImplementedError("chunk bidirectional attention is only supported on SM90/SM100/SM110")
+        raise NotImplementedError(
+            "chunk bidirectional attention is only supported on SM90/SM100/SM110"
+        )
     assert bi_attn_ends.dtype == torch.int32, "bi_attn_ends must be int32"
     assert bi_attn_begins.dtype == torch.int32, "bi_attn_begins must be int32"
-    assert bi_attn_ends.device == q.device and bi_attn_begins.device == q.device, (
-        "bi_attn_ends and bi_attn_begins must be on the same device as q"
-    )
-    assert bi_attn_ends.shape == (k.shape[0],) and bi_attn_begins.shape == (k.shape[0],), (
-        "bi_attn_ends and bi_attn_begins must have shape (total_k,)"
-    )
-    assert bi_attn_ends.stride(0) == 1 and bi_attn_begins.stride(0) == 1, (
-        "bi_attn_ends and bi_attn_begins must be contiguous"
-    )
-    assert bi_attn_k_block_flags is not None or bi_attn_k_block_size is None, (
-        "bi_attn_k_block_size is only meaningful with bi_attn_k_block_flags"
-    )
-    assert bi_attn_q_block_flags is not None or bi_attn_q_block_size is None, (
-        "bi_attn_q_block_size is only meaningful with bi_attn_q_block_flags"
-    )
+    assert (
+        bi_attn_ends.device == q.device and bi_attn_begins.device == q.device
+    ), "bi_attn_ends and bi_attn_begins must be on the same device as q"
+    assert bi_attn_ends.shape == (k.shape[0],) and bi_attn_begins.shape == (
+        k.shape[0],
+    ), "bi_attn_ends and bi_attn_begins must have shape (total_k,)"
+    assert (
+        bi_attn_ends.stride(0) == 1 and bi_attn_begins.stride(0) == 1
+    ), "bi_attn_ends and bi_attn_begins must be contiguous"
+    assert (
+        bi_attn_k_block_flags is not None or bi_attn_k_block_size is None
+    ), "bi_attn_k_block_size is only meaningful with bi_attn_k_block_flags"
+    assert (
+        bi_attn_q_block_flags is not None or bi_attn_q_block_size is None
+    ), "bi_attn_q_block_size is only meaningful with bi_attn_q_block_flags"
     if bi_attn_k_block_flags is not None:
-        assert arch // 10 in [9, 10, 11], (
-            "bi_attn_k_block_flags are only used by SM90/SM100/SM110 backward"
-        )
+        assert arch // 10 in [
+            9,
+            10,
+            11,
+        ], "bi_attn_k_block_flags are only used by SM90/SM100/SM110 backward"
         assert bi_attn_k_block_flags.dtype == torch.int32, "bi_attn_k_block_flags must be int32"
-        assert bi_attn_k_block_flags.device == q.device, (
-            "bi_attn_k_block_flags must be on the same device as q"
-        )
-        assert bi_attn_k_block_flags.ndim == 2 and bi_attn_k_block_flags.shape[0] == cu_seqlens_k.shape[0] - 1, (
-            "bi_attn_k_block_flags must have shape (batch, num_k_blocks)"
-        )
+        assert (
+            bi_attn_k_block_flags.device == q.device
+        ), "bi_attn_k_block_flags must be on the same device as q"
+        assert (
+            bi_attn_k_block_flags.ndim == 2
+            and bi_attn_k_block_flags.shape[0] == cu_seqlens_k.shape[0] - 1
+        ), "bi_attn_k_block_flags must have shape (batch, num_k_blocks)"
         assert bi_attn_k_block_flags.stride(-1) == 1, "bi_attn_k_block_flags must be contiguous"
-        expected_k_block_size = _bi_attn_k_block_size_bwd(
-            arch, q.shape[-1], v.shape[-1], causal
-        )
+        expected_k_block_size = _bi_attn_k_block_size_bwd(arch, q.shape[-1], v.shape[-1], causal)
         if bi_attn_k_block_size is not None:
             assert bi_attn_k_block_size == expected_k_block_size, (
                 f"bi_attn_k_block_flags were built with k_block_size={bi_attn_k_block_size}, "
                 f"but the selected backward kernel uses k_block_size={expected_k_block_size}"
             )
         if max_seqlen_k is not None:
-            expected_num_blocks = (max_seqlen_k + expected_k_block_size - 1) // expected_k_block_size
+            expected_num_blocks = (
+                max_seqlen_k + expected_k_block_size - 1
+            ) // expected_k_block_size
             assert bi_attn_k_block_flags.shape[1] == expected_num_blocks, (
                 f"bi_attn_k_block_flags shape {bi_attn_k_block_flags.shape} does not match "
                 f"max_seqlen_k={max_seqlen_k} and k_block_size={expected_k_block_size}"
             )
     if bi_attn_q_block_flags is not None:
-        assert arch // 10 in [9, 10, 11], (
-            "bi_attn_q_block_flags are only used by SM90/SM100/SM110 forward"
-        )
+        assert arch // 10 in [
+            9,
+            10,
+            11,
+        ], "bi_attn_q_block_flags are only used by SM90/SM100/SM110 forward"
         assert bi_attn_q_block_flags.dtype == torch.int32, "bi_attn_q_block_flags must be int32"
-        assert bi_attn_q_block_flags.device == q.device, (
-            "bi_attn_q_block_flags must be on the same device as q"
-        )
-        assert bi_attn_q_block_flags.ndim == 2 and bi_attn_q_block_flags.shape[0] == cu_seqlens_q.shape[0] - 1, (
-            "bi_attn_q_block_flags must have shape (batch, num_q_blocks)"
-        )
+        assert (
+            bi_attn_q_block_flags.device == q.device
+        ), "bi_attn_q_block_flags must be on the same device as q"
+        assert (
+            bi_attn_q_block_flags.ndim == 2
+            and bi_attn_q_block_flags.shape[0] == cu_seqlens_q.shape[0] - 1
+        ), "bi_attn_q_block_flags must have shape (batch, num_q_blocks)"
         assert bi_attn_q_block_flags.stride(-1) == 1, "bi_attn_q_block_flags must be contiguous"
-        expected_q_block_size = _bi_attn_q_block_size_fwd(
-            arch, q.shape[-1], v.shape[-1], causal
-        )
+        expected_q_block_size = _bi_attn_q_block_size_fwd(arch, q.shape[-1], v.shape[-1], causal)
         if bi_attn_q_block_size is not None:
             assert bi_attn_q_block_size == expected_q_block_size, (
                 f"bi_attn_q_block_flags were built with q_block_size={bi_attn_q_block_size}, "
                 f"but the selected forward kernel uses q_block_size={expected_q_block_size}"
             )
         if max_seqlen_q is not None:
-            expected_num_q_blocks = (max_seqlen_q + expected_q_block_size - 1) // expected_q_block_size
+            expected_num_q_blocks = (
+                max_seqlen_q + expected_q_block_size - 1
+            ) // expected_q_block_size
             assert bi_attn_q_block_flags.shape[1] == expected_num_q_blocks, (
                 f"bi_attn_q_block_flags shape {bi_attn_q_block_flags.shape} does not match "
                 f"max_seqlen_q={max_seqlen_q} and q_block_size={expected_q_block_size}"
             )
 
     return FlashAttnVarlenFunc.apply(
-        q, k, v,
+        q,
+        k,
+        v,
         None,  # qv
-        cu_seqlens_q, cu_seqlens_k,
-        seqused_q, seqused_k,
-        max_seqlen_q, max_seqlen_k,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        seqused_q,
+        seqused_k,
+        max_seqlen_q,
+        max_seqlen_k,
         None,  # min_seqlen_k
         None,  # gather_kv_indices
         None,  # page_table
-        softmax_scale, causal,
+        softmax_scale,
+        causal,
         (None, None),  # window_size
         None,  # learnable_sink
-        0.0,   # softcap
-        num_splits, pack_gqa, deterministic,
+        0.0,  # softcap
+        num_splits,
+        pack_gqa,
+        deterministic,
         None,  # score_mod
         None,  # score_mod_bwd
         None,  # aux_tensors
         return_lse,
         None,  # chunk_size
-        bi_attn_ends, bi_attn_begins,
+        bi_attn_ends,
+        bi_attn_begins,
         bi_attn_k_block_flags,
         bi_attn_q_block_flags,
     )
@@ -2739,10 +3086,12 @@ def _flash_attn_fwd_combine(
     Returns:
         None
     """
-    assert out_partial.dtype in [torch.float16, torch.bfloat16, torch.float32], (
-        "out_partial must be fp16, bf16, or fp32"
-    )
-    if not is_fake_mode():
+    assert out_partial.dtype in [
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+    ], "out_partial must be fp16, bf16, or fp32"
+    if not is_compile_only():
         assert out_partial.is_cuda and lse_partial.is_cuda, "tensors must be on CUDA device"
     # Determine if this is variable length based on dimensions
     is_varlen = out_partial.dim() == 4
@@ -2753,7 +3102,7 @@ def _flash_attn_fwd_combine(
         (num_splits_dynamic_ptr, "num_splits_dynamic_ptr"),
     ]:
         if t is not None:
-            if not is_fake_mode():
+            if not is_compile_only():
                 assert t.is_cuda, f"{name} must be on CUDA device"
             assert t.is_contiguous(), f"{name} must be contiguous"
     head_dim = out_partial.shape[-1]
@@ -2787,13 +3136,17 @@ def _flash_attn_fwd_combine(
         varlen_batch_idx is not None,
     )
     if compile_key not in _flash_attn_fwd_combine.compile_cache:
-        _flash_attn_fwd_combine.compile_cache[compile_key] = _compile_fwd_combine(
-            *compile_key
-        )
-    if not is_fake_mode():
+        _flash_attn_fwd_combine.compile_cache[compile_key] = _compile_fwd_combine(*compile_key)
+    if not is_compile_only():
         _flash_attn_fwd_combine.compile_cache[compile_key](
-            out_partial, lse_partial, out, lse,
-            cu_seqlens, seqused, num_splits_dynamic_ptr, varlen_batch_idx,
+            out_partial,
+            lse_partial,
+            out,
+            lse,
+            cu_seqlens,
+            seqused,
+            num_splits_dynamic_ptr,
+            varlen_batch_idx,
             semaphore_to_reset,
         )
 

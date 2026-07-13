@@ -31,3 +31,64 @@ pip install -e "flash_attn/cute[dev]"       # CUDA 12.x
 pip install -e "flash_attn/cute[dev,cu13]"  # CUDA 13.x (e.g. B200)
 pytest tests/cute/
 ```
+
+## CuTe AOT
+
+FA4 can precompile its CuTe forward, backward, and auxiliary kernels for
+Hopper (SM90) and Blackwell (SM100) using the TVM FFI ABI. A bundle is a
+direct mapping from raw JIT compile keys to exported CuTe objects; attention
+entry points share this same AOT layer.
+
+Load a bundle before calling the existing attention API:
+
+```python
+from flash_attn.cute import load_aot_bundle
+
+load_aot_bundle("/path/to/bundle", mode="require")
+```
+
+Alternatively set:
+
+```sh
+export FLASH_ATTENTION_AOT_BUNDLE=/path/to/bundle
+export FLASH_ATTENTION_AOT_MODE=require
+```
+
+Modes:
+
+- `off`: ignore configured bundles and use the existing cache/JIT path.
+- `prefer`: use AOT when available, then persistent cache, then JIT. The first
+  miss for each unique compiled kernel emits its exact raw compile key.
+- `require`: require an exact artifact from the validated bundle and never
+  silently fall back to persistent cache or JIT.
+
+For each `prefer` miss, the warning prints the raw compile key and its TOML
+table, for example `kernels.sm_90.fwd.compile_keys`. Add that tuple as one
+string in the named table:
+
+```toml
+[kernels.sm_90.fwd]
+compile_keys = [
+  '(Float16, 64, 64, 4, True, False, ...)',
+]
+```
+
+Each tuple maps to exactly one AOT artifact. Set `FA_LOG_LEVEL=1` to log AOT
+hits with the matched family, artifact path, and compile key.
+
+Building a bundle does not require a visible GPU. The builder uses fake tensors
+and the target architecture from the TOML table path, so a packaging machine
+can run:
+
+```sh
+CUDA_VISIBLE_DEVICES="" FA_LOG_LEVEL=0 fa4-aot build tools/aot/config.toml
+```
+
+The build machine still needs the CUDA toolkit and `ptxas`; executing the
+bundle requires a compatible target GPU.
+
+Bundles include a versioned manifest, source/runtime compatibility stamps,
+codegen settings (`FA_CLC`, `FA_DISABLE_2CTA`, and device logging level),
+per-object symbols, sizes, and SHA-256 checksums. A bundle built for another GPU
+architecture or a different Python/CuTe DSL/TVM FFI/CUDA/codegen environment
+is rejected before launch.
