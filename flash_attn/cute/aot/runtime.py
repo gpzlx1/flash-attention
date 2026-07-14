@@ -332,10 +332,10 @@ def _require_miss_message(prefix: str, family: str, key: CompileKeyType) -> str:
 
 
 def log_jit_fallback_once(family: str, key: CompileKeyType) -> None:
-    """Log one replayable warning for each configured AOT artifact miss."""
+    """Log one replayable warning for each JIT fallback in prefer mode."""
 
     _load_from_environment_once()
-    if _mode != "prefer" or _bundle is None:
+    if _mode != "prefer":
         return
     identity = ArtifactIdentity.from_compile_key(family, key)
     with _jit_fallback_lock:

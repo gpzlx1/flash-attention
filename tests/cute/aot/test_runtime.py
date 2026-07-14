@@ -345,6 +345,24 @@ def test_prefer_mode_logs_each_missing_key_once(caplog):
     assert "compile_key=('second',)" in messages[1]
 
 
+def test_prefer_mode_without_bundle_logs_each_missing_key_once(caplog):
+    key = ("no-bundle-first",)
+    caplog.set_level(logging.WARNING, logger="flash_attn_aot")
+    configure_aot(mode="prefer", bundle=None)
+    try:
+        assert key not in JITCache(name="fwd")
+        assert key not in JITCache(name="fwd")
+    finally:
+        configure_aot(mode="off")
+
+    messages = [
+        record.message for record in caplog.records if "FA4 AOT miss" in record.message
+    ]
+    assert len(messages) == 1
+    assert "family=fwd" in messages[0]
+    assert "compile_key=('no-bundle-first',)" in messages[0]
+
+
 def test_aot_hit_log_includes_compile_key_and_artifact(caplog, monkeypatch, tmp_path):
     key = ("hit",)
     function = object()

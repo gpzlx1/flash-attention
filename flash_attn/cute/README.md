@@ -56,8 +56,8 @@ export FLASH_ATTENTION_AOT_BUNDLE=/path/to/bundle
 Modes:
 
 - `prefer` (default): use AOT when an AOT bundle is configured, then persistent
-  cache, then JIT. The first miss for each unique compiled kernel emits its
-  exact raw compile key.
+  cache, then JIT. Each unique JIT fallback emits its exact raw compile key,
+  including when no bundle is configured.
 - `off`: ignore configured bundles and use the existing cache/JIT path.
 - `require`: require an exact artifact from the validated bundle and never
   silently fall back to persistent cache or JIT.
