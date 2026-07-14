@@ -76,12 +76,27 @@ def test_bundle_rejects_corrupt_artifact(tmp_path):
         bundle.validate()
 
 
-def test_require_mode_rejects_cache_miss():
+def test_require_mode_rejects_cache_miss(caplog):
+    caplog.set_level(logging.WARNING, logger="flash_attn_aot")
     configure_aot(mode="require", bundle=None)
     try:
         with pytest.raises(RuntimeError, match="no AOT bundle") as error:
             ("missing",) in JITCache(name="fwd")
         assert "compile_key=('missing',)" in str(error.value)
+    finally:
+        configure_aot(mode="off")
+    assert "FA4 AOT miss" in caplog.text
+
+
+def test_environment_defaults_to_prefer_mode(monkeypatch):
+    monkeypatch.delenv("FLASH_ATTENTION_AOT_MODE", raising=False)
+    monkeypatch.delenv("FLASH_ATTENTION_AOT_BUNDLE", raising=False)
+    monkeypatch.setattr(aot_runtime, "_mode", "off")
+    monkeypatch.setattr(aot_runtime, "_bundle", None)
+    monkeypatch.setattr(aot_runtime, "_environment_checked", False)
+
+    try:
+        assert aot_runtime.aot_mode_generation()[0] == "prefer"
     finally:
         configure_aot(mode="off")
 
@@ -134,6 +149,15 @@ def test_off_mode_memory_hit_skips_aot_lookup(monkeypatch):
         assert key in cache
     finally:
         configure_aot(mode="off")
+
+
+def test_off_mode_suppresses_aot_logs(caplog):
+    caplog.set_level(logging.INFO, logger="flash_attn_aot")
+    configure_aot(mode="off")
+
+    aot_runtime._log_aot(logging.INFO, "AOT log must be suppressed")
+
+    assert "AOT log must be suppressed" not in caplog.text
 
 
 def test_aot_resident_hit_skips_repeated_bundle_lookup():
@@ -302,7 +326,7 @@ def test_prefer_mode_logs_each_missing_key_once(caplog):
         def lookup(_family, _key):
             return None
 
-    caplog.set_level(logging.WARNING, logger="flash_attn")
+    caplog.set_level(logging.WARNING, logger="flash_attn_aot")
     configure_aot(mode="prefer", bundle=MissingBundle())
     try:
         assert ("first",) not in JITCache(name="fwd")
@@ -325,13 +349,13 @@ def test_aot_hit_log_includes_compile_key_and_artifact(caplog, monkeypatch, tmp_
     key = ("hit",)
     function = object()
 
-    original_level = fa_logging.get_fa_log_level()
-    caplog.set_level(logging.INFO, logger="flash_attn")
-    monkeypatch.setattr(fa_logging, "_fa_log_level", 1)
+    caplog.set_level(logging.INFO, logger="flash_attn_aot")
     bundle = _make_integrity_bundle(
         tmp_path,
         compile_key_digest_value=compile_key_digest(key),
     )
+    target_arch = bundle.manifest.target_archs[0]
+    monkeypatch.setenv("FLASH_ATTENTION_ARCH", target_arch)
     monkeypatch.setattr(
         aot_runtime.cute.runtime,
         "load_module",
@@ -342,11 +366,10 @@ def test_aot_hit_log_includes_compile_key_and_artifact(caplog, monkeypatch, tmp_
         assert key in JITCache(name="fwd")
     finally:
         configure_aot(mode="off")
-        monkeypatch.setattr(fa_logging, "_fa_log_level", original_level)
 
     assert any(
         "FA4 AOT hit family=fwd" in record.message
-        and "artifact=sm_90/fwd/test.o" in record.message
+        and f"artifact={target_arch}/fwd/test.o" in record.message
         and "compile_key=('hit',)" in record.message
         for record in caplog.records
     )

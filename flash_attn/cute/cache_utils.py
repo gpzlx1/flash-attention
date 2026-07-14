@@ -33,7 +33,7 @@ for _lib_path in cute.runtime.find_runtime_libraries(enable_tvm_ffi=False):
 CompileKeyType: TypeAlias = tuple[Hashable, ...]
 CallableFunction: TypeAlias = JitCompiledFunction | tvm_ffi.Function
 COMPILE_KEY_ENCODING = "pickle-sha256-v1"
-_aot_mode = os.environ.get("FLASH_ATTENTION_AOT_MODE", "off")
+_aot_mode = os.environ.get("FLASH_ATTENTION_AOT_MODE", "prefer")
 _aot_generation = 0
 _aot_state_initialized = _aot_mode == "off"
 

@@ -51,14 +51,14 @@ Alternatively set:
 
 ```sh
 export FLASH_ATTENTION_AOT_BUNDLE=/path/to/bundle
-export FLASH_ATTENTION_AOT_MODE=require
 ```
 
 Modes:
 
+- `prefer` (default): use AOT when an AOT bundle is configured, then persistent
+  cache, then JIT. The first miss for each unique compiled kernel emits its
+  exact raw compile key.
 - `off`: ignore configured bundles and use the existing cache/JIT path.
-- `prefer`: use AOT when available, then persistent cache, then JIT. The first
-  miss for each unique compiled kernel emits its exact raw compile key.
 - `require`: require an exact artifact from the validated bundle and never
   silently fall back to persistent cache or JIT.
 
@@ -73,8 +73,9 @@ compile_keys = [
 ]
 ```
 
-Each tuple maps to exactly one AOT artifact. Set `FA_LOG_LEVEL=1` to log AOT
-hits with the matched family, artifact path, and compile key.
+Each tuple maps to exactly one AOT artifact. AOT logs are enabled in `prefer`
+and `require` modes and include matched family, artifact path, and compile key.
+`off` disables AOT logging.
 
 Building a bundle does not require a visible GPU. The builder uses fake tensors
 and the target architecture from the TOML table path, so a packaging machine

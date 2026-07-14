@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import sys
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -19,7 +20,6 @@ from flash_attn.cute.cache_utils import (
     CompileKeyType,
     set_aot_runtime_state,
 )
-from flash_attn.cute.fa_logging import fa_log
 
 from .manifest import (
     COMPILE_KEY_ENCODING,
@@ -161,8 +161,8 @@ class AOTBundle:
             )
             function = getattr(module, record.symbol)
             self._functions[identity] = function
-            fa_log(
-                1,
+            _log_aot(
+                logging.INFO,
                 "FA4 AOT hit "
                 f"family={family} arch={target_arch} artifact={record.relative_path} "
                 f"compile_key={_compile_key_literal(family, key, target_arch)}",
@@ -178,15 +178,40 @@ class AOTBundle:
 
 
 _bundle: AOTBundle | None = None
-_mode: AOTMode = "off"
+_mode: AOTMode = "prefer"
 _generation = 0
 _environment_checked = False
 _jit_fallback_logged_keys: set[ArtifactIdentity] = set()
 _jit_fallback_lock = threading.Lock()
-_logger = logging.getLogger("flash_attn")
+_AOT_LOGGER_NAME = "flash_attn_aot"
+_aot_logger = logging.getLogger(_AOT_LOGGER_NAME)
+_aot_log_handler: logging.Handler | None = None
+
+
+def _configure_aot_logging() -> None:
+    global _aot_log_handler
+
+    if _mode == "off":
+        if _aot_log_handler is not None:
+            _aot_logger.removeHandler(_aot_log_handler)
+            _aot_log_handler = None
+        return
+    if _aot_log_handler is None:
+        _aot_log_handler = logging.StreamHandler(sys.stdout)
+        _aot_log_handler.setFormatter(logging.Formatter("[FA AOT] %(message)s"))
+        _aot_logger.addHandler(_aot_log_handler)
+    _aot_logger.setLevel(logging.DEBUG)
+
+
+def _log_aot(level: int, message: str) -> None:
+    if _mode == "off":
+        return
+    _configure_aot_logging()
+    _aot_logger.log(level, message)
 
 
 def _publish_state() -> None:
+    _configure_aot_logging()
     set_aot_runtime_state(_mode, _generation)
 
 
@@ -205,7 +230,7 @@ def load_aot_bundle(path: str | Path, mode: AOTMode = "prefer") -> AOTBundle:
     return bundle
 
 
-def configure_aot(*, mode: AOTMode = "off", bundle: AOTBundle | None = None) -> None:
+def configure_aot(*, mode: AOTMode = "prefer", bundle: AOTBundle | None = None) -> None:
     """Configure AOT state programmatically, primarily for tests and embedding."""
 
     global _bundle, _mode, _generation, _environment_checked
@@ -221,7 +246,7 @@ def _load_from_environment_once() -> None:
     if _environment_checked:
         return
     _environment_checked = True
-    mode = _normalize_mode(os.environ.get("FLASH_ATTENTION_AOT_MODE", "off"))
+    mode = _normalize_mode(os.environ.get("FLASH_ATTENTION_AOT_MODE", "prefer"))
     path = os.environ.get("FLASH_ATTENTION_AOT_BUNDLE")
     if path:
         load_aot_bundle(path, mode=mode)
@@ -253,15 +278,16 @@ def require_aot() -> bool:
 def aot_miss_error(family: str, key: CompileKeyType) -> RuntimeError:
     _load_from_environment_once()
     if _bundle is None:
-        return RuntimeError(
-            _require_miss_message(
-                "FLASH_ATTENTION_AOT_MODE=require but no AOT bundle is configured; "
-                "set FLASH_ATTENTION_AOT_BUNDLE or call load_aot_bundle",
-                family,
-                key,
-            )
+        message = _require_miss_message(
+            "FLASH_ATTENTION_AOT_MODE=require but no AOT bundle is configured; "
+            "set FLASH_ATTENTION_AOT_BUNDLE or call load_aot_bundle",
+            family,
+            key,
         )
-    return RuntimeError(_bundle.miss_message(family, key))
+    else:
+        message = _bundle.miss_message(family, key)
+    _log_aot(logging.WARNING, f"FA4 AOT miss {message}")
+    return RuntimeError(message)
 
 
 def _target_arch_for_kernel_key(family: str, key: CompileKeyType) -> str | None:
@@ -318,18 +344,16 @@ def log_jit_fallback_once(family: str, key: CompileKeyType) -> None:
         _jit_fallback_logged_keys.add(identity)
         target_arch = _target_arch_for_kernel_key(family, key)
         if target_arch is None:
-            _logger.warning(
-                "FA4 AOT miss family=%s arch=unknown compile_key=%s",
-                family,
-                _compile_key_literal(family, key),
+            _log_aot(
+                logging.WARNING,
+                "FA4 AOT miss "
+                f"family={family} arch=unknown compile_key={_compile_key_literal(family, key)}",
             )
         else:
-            _logger.warning(
-                "FA4 AOT miss family=%s arch=%s compile_key=%s "
-                "toml_table=kernels.%s.%s.compile_keys",
-                family,
-                target_arch,
-                _compile_key_literal(family, key, target_arch),
-                target_arch,
-                family,
+            _log_aot(
+                logging.WARNING,
+                "FA4 AOT miss "
+                f"family={family} arch={target_arch} "
+                f"compile_key={_compile_key_literal(family, key, target_arch)} "
+                f"toml_table=kernels.{target_arch}.{family}.compile_keys",
             )
