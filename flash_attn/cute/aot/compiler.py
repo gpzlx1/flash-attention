@@ -9,7 +9,7 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 from flash_attn.cute.cache_utils import ArtifactIdentity, CapturedArtifact
 
@@ -49,6 +49,166 @@ class _ReplayRequest:
     causal: bool = False
     has_window_left: bool = False
     has_window_right: bool = False
+
+
+@dataclass(frozen=True)
+class _CompileKeyLayout:
+    """Named view over one dispatcher compile-key tuple layout.
+
+    Compile keys remain raw tuples because they are the JIT cache ABI. AOT
+    replay only supports the layouts declared here, so tuple layout changes
+    fail closed instead of being interpreted with stale positional indexes.
+    """
+
+    name: str
+    fields: tuple[str, ...]
+
+    def unpack(self, key: tuple[object, ...]) -> Mapping[str, object] | None:
+        if len(key) != len(self.fields):
+            return None
+        return dict(zip(self.fields, key, strict=True))
+
+
+_FWD_KEY_LAYOUT = _CompileKeyLayout(
+    "forward",
+    (
+        "dtype",
+        "head_dim",
+        "head_dim_v",
+        "qhead_per_kvhead",
+        "causal",
+        "score_mod_hash",
+        "mask_mod_hash",
+        "use_block_sparsity",
+        "block_sparse_broadcast_pattern",
+        "aux_tensor_metadata",
+        "lse_is_none",
+        "cu_seqlens_q_is_none",
+        "cu_seqlens_k_is_none",
+        "seqused_q_is_none",
+        "seqused_k_is_none",
+        "has_page_table",
+        "has_window_left",
+        "has_window_right",
+        "has_learnable_sink",
+        "has_q_descale",
+        "has_k_descale",
+        "has_v_descale",
+        "tile_m",
+        "tile_n",
+        "q_stage",
+        "num_threads",
+        "is_split_kv",
+        "pack_gqa",
+        "arch",
+        "paged_kv_non_tma",
+        "use_2cta_instrs",
+        "q_subtile_factor",
+        "chunk_size_is_none",
+        "bi_attn_ends_is_none",
+        "bi_attn_q_block_flags_is_none",
+        "mma_pv_is_rs",
+        "intra_wg_overlap",
+        "use_clc_scheduler",
+        "has_qv",
+        "gather_kv_length",
+        "sparse_kv",
+        "disable_sparse_kv_bitmask",
+        "device_log_level",
+    ),
+)
+
+_BWD_KEY_LAYOUTS = {
+    "sm_90": _CompileKeyLayout(
+        "sm90 backward",
+        (
+            "arch",
+            "dtype",
+            "head_dim",
+            "head_dim_v",
+            "qhead_per_kvhead",
+            "causal",
+            "has_window_left",
+            "has_window_right",
+            "m_block_size",
+            "n_block_size",
+            "num_threads",
+            "pack_gqa",
+            "num_stages_q",
+            "num_stages_do",
+            "sdp_swap_ab",
+            "dkv_swap_ab",
+            "dq_swap_ab",
+            "atom_layout_m_sdp",
+            "atom_layout_n_dkv",
+            "atom_layout_m_dq",
+            "v_in_regs",
+            "dq_single_wg",
+            "deterministic",
+            "cu_seqlens_q_is_none",
+            "cu_seqlens_k_is_none",
+            "seqused_q_is_none",
+            "seqused_k_is_none",
+            "score_mod_hash",
+            "score_mod_bwd_hash",
+            "mask_mod_hash",
+            "num_aux_tensors",
+            "use_block_sparsity",
+            "block_sparse_broadcast_pattern",
+            "chunk_size_is_none",
+            "bi_attn_ends_is_none",
+            "bi_attn_begins_is_none",
+            "bi_attn_k_block_flags_is_none",
+            "q_broadcast_dims",
+            "k_broadcast_dims",
+            "v_broadcast_dims",
+            "dout_broadcast_dims",
+            "q_has_one_block",
+            "k_has_one_block",
+        ),
+    ),
+    "sm_100": _CompileKeyLayout(
+        "sm100 backward",
+        (
+            "arch",
+            "dtype",
+            "head_dim",
+            "head_dim_v",
+            "qhead_per_kvhead",
+            "causal",
+            "has_window_left",
+            "has_window_right",
+            "m_block_size",
+            "n_block_size",
+            "num_threads",
+            "pack_gqa",
+            "cluster_size",
+            "use_2cta_instrs",
+            "deterministic",
+            "spt",
+            "score_mod_hash",
+            "score_mod_bwd_hash",
+            "mask_mod_hash",
+            "num_aux_tensors",
+            "use_block_sparsity",
+            "block_sparse_broadcast_pattern",
+            "cu_seqlens_q_is_none",
+            "cu_seqlens_k_is_none",
+            "seqused_q_is_none",
+            "seqused_k_is_none",
+            "chunk_size_is_none",
+            "bi_attn_ends_is_none",
+            "bi_attn_begins_is_none",
+            "bi_attn_k_block_flags_is_none",
+            "q_broadcast_dims",
+            "k_broadcast_dims",
+            "v_broadcast_dims",
+            "dout_broadcast_dims",
+            "q_has_one_block",
+            "k_has_one_block",
+        ),
+    ),
+}
 
 
 def _compile_replay_request(request: _ReplayRequest):
@@ -167,126 +327,130 @@ def _replay_request_for_kernel_key(
 ) -> _ReplayRequest | None:
     """Reconstruct a standard dense, varlen, or chunk-attention invocation."""
 
-    key = kernel_key.compile_key
     if kernel_key.family == "fwd":
-        if len(key) != 43:
+        key = _FWD_KEY_LAYOUT.unpack(kernel_key.compile_key)
+        if key is None:
             return None
-        dtype = _dtype_name(key[0])
-        if dtype is None or key[28] != int(kernel_key.target_arch.removeprefix("sm_")):
+        dtype = _dtype_name(key["dtype"])
+        if dtype is None or key["arch"] != int(kernel_key.target_arch.removeprefix("sm_")):
             return None
         if not (
-            isinstance(key[4], bool)
-            and key[5] is False
-            and key[6] is False
-            and key[7] is False
-            and key[8] is None
-            and key[9] is None
-            and key[13] is True
-            and key[14] is True
-            and key[15] is False
-            and key[18] is False
-            and key[19] is False
-            and key[20] is False
-            and key[21] is False
-            and key[26] is False
-            and key[29] is False
-            and key[33] is True
-            and key[34] is True
-            and key[38] is False
-            and key[39] is None
-            and key[40] is None
-            and key[41] is None
+            isinstance(key["causal"], bool)
+            and key["score_mod_hash"] is False
+            and key["mask_mod_hash"] is False
+            and key["use_block_sparsity"] is False
+            and key["block_sparse_broadcast_pattern"] is None
+            and key["aux_tensor_metadata"] is None
+            and key["seqused_q_is_none"] is True
+            and key["seqused_k_is_none"] is True
+            and key["has_page_table"] is False
+            and key["has_learnable_sink"] is False
+            and key["has_q_descale"] is False
+            and key["has_k_descale"] is False
+            and key["has_v_descale"] is False
+            and key["is_split_kv"] is False
+            and key["paged_kv_non_tma"] is False
+            and key["bi_attn_ends_is_none"] is True
+            and key["bi_attn_q_block_flags_is_none"] is True
+            and key["has_qv"] is False
+            and key["gather_kv_length"] is None
+            and key["sparse_kv"] is None
+            and key["disable_sparse_kv_bitmask"] is None
         ):
             return None
-        if not all(isinstance(key[index], int) for index in (1, 2, 3)):
+        if not all(
+            isinstance(key[name], int) for name in ("head_dim", "head_dim_v", "qhead_per_kvhead")
+        ):
             return None
         if (
-            not isinstance(key[27], bool)
-            or not isinstance(key[10], bool)
-            or not isinstance(key[11], bool)
-            or key[11] != key[12]
-            or not isinstance(key[16], bool)
-            or not isinstance(key[17], bool)
-            or not isinstance(key[32], bool)
+            not isinstance(key["pack_gqa"], bool)
+            or not isinstance(key["lse_is_none"], bool)
+            or not isinstance(key["cu_seqlens_q_is_none"], bool)
+            or key["cu_seqlens_q_is_none"] != key["cu_seqlens_k_is_none"]
+            or not isinstance(key["has_window_left"], bool)
+            or not isinstance(key["has_window_right"], bool)
+            or not isinstance(key["chunk_size_is_none"], bool)
         ):
             return None
         return _ReplayRequest(
             target_arch=kernel_key.target_arch,
             dtype=dtype,
-            head_dim=key[1],
-            head_dim_v=key[2],
-            qhead_per_kvhead=key[3],
-            pack_gqa=key[27],
+            head_dim=key["head_dim"],
+            head_dim_v=key["head_dim_v"],
+            qhead_per_kvhead=key["qhead_per_kvhead"],
+            pack_gqa=key["pack_gqa"],
             training=False,
-            needs_lse=not key[10],
-            is_varlen=not key[11],
-            chunk_attention=not key[32],
-            causal=key[4],
-            has_window_left=key[16],
-            has_window_right=key[17],
+            needs_lse=not key["lse_is_none"],
+            is_varlen=not key["cu_seqlens_q_is_none"],
+            chunk_attention=not key["chunk_size_is_none"],
+            causal=key["causal"],
+            has_window_left=key["has_window_left"],
+            has_window_right=key["has_window_right"],
         )
 
-    if kernel_key.family != "bwd" or len(key) < 30:
+    if kernel_key.family != "bwd":
         return None
-    if key[0] != int(kernel_key.target_arch.removeprefix("sm_")):
+    layout = _BWD_KEY_LAYOUTS[kernel_key.target_arch]
+    key = layout.unpack(kernel_key.compile_key)
+    if key is None:
         return None
-    dtype = _dtype_name(key[1])
+    if key["arch"] != int(kernel_key.target_arch.removeprefix("sm_")):
+        return None
+    dtype = _dtype_name(key["dtype"])
     if dtype is None:
         return None
-    if kernel_key.target_arch == "sm_90":
-        deterministic_index = 22
-        chunk_index = 33
-        cu_seqlens_q_index = 23
-        cu_seqlens_k_index = 24
-        seqused_q_index = 25
-        seqused_k_index = 26
-        score_indexes = (27, 28, 29)
-        feature_indexes = (30, 31, 32)
-        absent_bi_indexes = (34, 35, 36)
-    else:
-        deterministic_index = 14
-        chunk_index = 26
-        cu_seqlens_q_index = 22
-        cu_seqlens_k_index = 23
-        seqused_q_index = 24
-        seqused_k_index = 25
-        score_indexes = (16, 17, 18)
-        feature_indexes = (19, 20, 21)
-        absent_bi_indexes = (27, 28, 29)
     if not (
-        key[cu_seqlens_q_index] == key[cu_seqlens_k_index]
-        and key[seqused_q_index] is True
-        and key[seqused_k_index] is True
-        and all(key[index] is False for index in score_indexes)
-        and all(key[index] in (False, None) for index in feature_indexes)
-        and all(key[index] is True for index in absent_bi_indexes)
+        key["cu_seqlens_q_is_none"] == key["cu_seqlens_k_is_none"]
+        and key["seqused_q_is_none"] is True
+        and key["seqused_k_is_none"] is True
+        and all(
+            key[name] is False for name in ("score_mod_hash", "score_mod_bwd_hash", "mask_mod_hash")
+        )
+        and all(
+            key[name] in (False, None)
+            for name in (
+                "num_aux_tensors",
+                "use_block_sparsity",
+                "block_sparse_broadcast_pattern",
+            )
+        )
+        and all(
+            key[name] is True
+            for name in (
+                "bi_attn_ends_is_none",
+                "bi_attn_begins_is_none",
+                "bi_attn_k_block_flags_is_none",
+            )
+        )
     ):
         return None
-    if not all(isinstance(key[index], int) for index in (2, 3, 4)):
+    if not all(
+        isinstance(key[name], int) for name in ("head_dim", "head_dim_v", "qhead_per_kvhead")
+    ):
         return None
     if (
-        not isinstance(key[11], bool)
-        or not isinstance(key[deterministic_index], bool)
-        or not isinstance(key[6], bool)
-        or not isinstance(key[7], bool)
-        or not isinstance(key[chunk_index], bool)
+        not isinstance(key["pack_gqa"], bool)
+        or not isinstance(key["deterministic"], bool)
+        or not isinstance(key["has_window_left"], bool)
+        or not isinstance(key["has_window_right"], bool)
+        or not isinstance(key["chunk_size_is_none"], bool)
     ):
         return None
     return _ReplayRequest(
         target_arch=kernel_key.target_arch,
         dtype=dtype,
-        head_dim=key[2],
-        head_dim_v=key[3],
-        qhead_per_kvhead=key[4],
-        pack_gqa=key[11],
+        head_dim=key["head_dim"],
+        head_dim_v=key["head_dim_v"],
+        qhead_per_kvhead=key["qhead_per_kvhead"],
+        pack_gqa=key["pack_gqa"],
         training=True,
-        deterministic=key[deterministic_index],
+        deterministic=key["deterministic"],
         needs_lse=True,
-        is_varlen=not key[cu_seqlens_q_index],
-        chunk_attention=not key[chunk_index],
-        causal=key[5],
-        has_window_left=key[6],
-        has_window_right=key[7],
+        is_varlen=not key["cu_seqlens_q_is_none"],
+        chunk_attention=not key["chunk_size_is_none"],
+        causal=key["causal"],
+        has_window_left=key["has_window_left"],
+        has_window_right=key["has_window_right"],
     )
 
 
@@ -303,7 +467,9 @@ def _compile_kernel_key(kernel_key: AOTKernelKey) -> list[CapturedArtifact]:
         if replay_request is None:
             raise RuntimeError(
                 "Cannot replay this AOT kernel key through the standard attention dispatcher: "
-                f"family={kernel_key.family}, compile_key={kernel_key.literal}"
+                f"family={kernel_key.family}, compile_key={kernel_key.literal}. "
+                "If the dispatcher compile-key ABI changed, update the matching "
+                "_CompileKeyLayout and replay validation."
             )
         captured = _compile_replay_request(replay_request)
     elif kernel_key.family == "bwd_pre":
