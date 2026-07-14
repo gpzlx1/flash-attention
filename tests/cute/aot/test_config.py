@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import cutlass
 import pytest
 
@@ -60,3 +62,16 @@ def test_config_rejects_unknown_fields(tmp_path):
 
     with pytest.raises(ValueError, match="Unknown output fields"):
         load_config(path)
+
+
+def test_release_config_covers_sm90_and_sm100():
+    repo_root = Path(__file__).parents[3]
+
+    config = load_config(repo_root / "tools/aot/config.toml")
+
+    assert config.target_archs == ("sm_100", "sm_90")
+    assert {(key.target_arch, key.family) for key in config.kernel_keys} == {
+        ("sm_90", "fwd"),
+        ("sm_100", "fwd"),
+    }
+    assert config.output_directory == repo_root / "flash_attn/cute/aot/bundle-artifacts"

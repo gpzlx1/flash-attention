@@ -51,6 +51,9 @@ fa4-aot = "flash_attn.cute.aot.cli:main"
 packages = ["flash_attn.cute", "flash_attn.cute.aot"]
 package-dir = {"flash_attn.cute" = ".", "flash_attn.cute.aot" = "aot"}
 
+[tool.setuptools.package-data]
+"flash_attn.cute.aot" = ["bundle-artifacts/manifest.json", "bundle-artifacts/*/*/*.o"]
+
 [tool.setuptools_scm]
 root = "../.."
 tag_regex = "^fa4-v(?P<version>.+)$"

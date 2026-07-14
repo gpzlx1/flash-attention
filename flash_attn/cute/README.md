@@ -53,6 +53,12 @@ Alternatively set:
 export FLASH_ATTENTION_AOT_BUNDLE=/path/to/bundle
 ```
 
+Release wheels include a default bundle at
+`flash_attn/cute/aot/bundle-artifacts/`. It is loaded automatically when its
+manifest is present; `FLASH_ATTENTION_AOT_BUNDLE` overrides that packaged
+location. The release config builds SM90 and SM100 artifacts into this one
+bundle on the packaging machine.
+
 Modes:
 
 - `prefer` (default): use AOT when an AOT bundle is configured, then persistent

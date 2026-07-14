@@ -101,6 +101,51 @@ def test_environment_defaults_to_prefer_mode(monkeypatch):
         configure_aot(mode="off")
 
 
+def test_environment_loads_packaged_bundle_by_default(monkeypatch, tmp_path):
+    bundle_path = tmp_path / "bundle"
+    bundle_path.mkdir()
+    (bundle_path / "manifest.json").write_text("{}", encoding="utf-8")
+    loaded_paths = []
+
+    def fake_load(path, mode):
+        loaded_paths.append((Path(path), mode))
+        configure_aot(mode=mode)
+
+    monkeypatch.delenv("FLASH_ATTENTION_AOT_MODE", raising=False)
+    monkeypatch.delenv("FLASH_ATTENTION_AOT_BUNDLE", raising=False)
+    monkeypatch.setattr(aot_runtime, "_DEFAULT_BUNDLE_PATH", bundle_path)
+    monkeypatch.setattr(aot_runtime, "load_aot_bundle", fake_load)
+    monkeypatch.setattr(aot_runtime, "_mode", "off")
+    monkeypatch.setattr(aot_runtime, "_bundle", None)
+    monkeypatch.setattr(aot_runtime, "_environment_checked", False)
+
+    try:
+        assert aot_runtime.aot_mode_generation()[0] == "prefer"
+    finally:
+        configure_aot(mode="off")
+
+    assert loaded_paths == [(bundle_path, "prefer")]
+
+
+def test_off_mode_skips_packaged_bundle(monkeypatch, tmp_path):
+    bundle_path = tmp_path / "bundle"
+    bundle_path.mkdir()
+    (bundle_path / "manifest.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("FLASH_ATTENTION_AOT_MODE", "off")
+    monkeypatch.delenv("FLASH_ATTENTION_AOT_BUNDLE", raising=False)
+    monkeypatch.setattr(aot_runtime, "_DEFAULT_BUNDLE_PATH", bundle_path)
+    monkeypatch.setattr(
+        aot_runtime,
+        "load_aot_bundle",
+        lambda *_args, **_kwargs: pytest.fail("off mode loaded the packaged bundle"),
+    )
+    monkeypatch.setattr(aot_runtime, "_mode", "prefer")
+    monkeypatch.setattr(aot_runtime, "_bundle", None)
+    monkeypatch.setattr(aot_runtime, "_environment_checked", False)
+
+    assert aot_runtime.aot_mode_generation()[0] == "off"
+
+
 def test_require_mode_rejects_preexisting_jit_cache_entry():
     key = ("already-compiled",)
     cache = JITCache(name="fwd")

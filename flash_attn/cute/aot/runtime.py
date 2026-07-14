@@ -25,6 +25,7 @@ from .manifest import (
     COMPILE_KEY_ENCODING,
     ArtifactRecord,
     BundleManifest,
+    MANIFEST_FILE_NAME,
     current_environment,
     load_manifest,
     sha256_file,
@@ -34,6 +35,7 @@ from .spec import AOTKernelKey
 
 AOTMode = Literal["off", "prefer", "require"]
 _VALID_MODES = {"off", "prefer", "require"}
+_DEFAULT_BUNDLE_PATH = Path(__file__).with_name("bundle-artifacts")
 
 
 def _normalize_mode(mode: str) -> AOTMode:
@@ -247,9 +249,16 @@ def _load_from_environment_once() -> None:
         return
     _environment_checked = True
     mode = _normalize_mode(os.environ.get("FLASH_ATTENTION_AOT_MODE", "prefer"))
+    if mode == "off":
+        _mode = mode
+        _generation += 1
+        _publish_state()
+        return
     path = os.environ.get("FLASH_ATTENTION_AOT_BUNDLE")
     if path:
         load_aot_bundle(path, mode=mode)
+    elif (_DEFAULT_BUNDLE_PATH / MANIFEST_FILE_NAME).is_file():
+        load_aot_bundle(_DEFAULT_BUNDLE_PATH, mode=mode)
     else:
         _mode = mode
         _generation += 1

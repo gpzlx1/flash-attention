@@ -27,6 +27,7 @@ fi
 ENABLE_FA2=${CUSTOM_ENABLE_FA2:-1}
 ENABLE_FA3=${CUSTOM_ENABLE_FA3:-1}
 ENABLE_FA4=${CUSTOM_ENABLE_FA4:-1}
+ENABLE_FA4_AOT=${CUSTOM_ENABLE_FA4_AOT:-1}
 
 if [ "$ENABLE_FA2" == "0" ] && [ "$ENABLE_FA3" == "0" ] && [ "$ENABLE_FA4" == "0" ]; then
     echo "build.sh: all of CUSTOM_ENABLE_FA2, CUSTOM_ENABLE_FA3, CUSTOM_ENABLE_FA4 are set to 0. Nothing to build." >&2
@@ -64,7 +65,7 @@ else
     echo "NVCC: not found"
 fi
 echo "FLASH_ATTN_CUDA_ARCHS: $FLASH_ATTN_CUDA_ARCHS"
-echo "ENABLE_FA2=$ENABLE_FA2, ENABLE_FA3=$ENABLE_FA3, ENABLE_FA4=$ENABLE_FA4"
+echo "ENABLE_FA2=$ENABLE_FA2, ENABLE_FA3=$ENABLE_FA3, ENABLE_FA4=$ENABLE_FA4, ENABLE_FA4_AOT=$ENABLE_FA4_AOT"
 echo "======================================="
 
 pip3 install packaging ninja -i http://bytedpypi.byted.org/simple --trusted-host bytedpypi.byted.org
@@ -105,6 +106,17 @@ fi
 # fa4: flash-attn-cute (Python package; Cutlass DSL JIT at runtime)
 if [ "$ENABLE_FA4" == "1" ]; then
     pip3 install build -i http://bytedpypi.byted.org/simple --trusted-host bytedpypi.byted.org
+    AOT_BUNDLE_DIR="$REPO_ROOT/flash_attn/cute/aot/bundle-artifacts"
+    rm -rf "$AOT_BUNDLE_DIR"
+    if [ "$ENABLE_FA4_AOT" == "1" ]; then
+        AOT_CONFIG="${CUSTOM_FA4_AOT_CONFIG:-$REPO_ROOT/tools/aot/config.toml}"
+        echo "Building bundled FA4 AOT artifacts from $AOT_CONFIG"
+        python3 -m flash_attn.cute.aot build "$AOT_CONFIG"
+        if [ ! -f "$AOT_BUNDLE_DIR/manifest.json" ]; then
+            echo "build.sh: AOT config must write its bundle to $AOT_BUNDLE_DIR." >&2
+            exit 1
+        fi
+    fi
     (cd "$REPO_ROOT/flash_attn/cute" && python3 -m build --wheel -o dist)
     cp -f "$REPO_ROOT/flash_attn/cute/dist"/*.whl "$REPO_ROOT/output/"
     built_any=true
